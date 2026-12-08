@@ -198,8 +198,8 @@
                                         {
                                             <li><a class="dropdown-item" asp-controller="Cliente" asp-action="Perfil"><i class="fas fa-user me-2"></i>Perfil</a></li>
                                             @if (User.IsInRole("Admin") ||
-                                                                                User.IsInRole("Lojista") ||
-                                                                                User.IsInRole("Entregador"))
+                                                 User.IsInRole("Lojista") ||
+                                                 User.IsInRole("Entregador"))
                                             {
                                                 <li>
                                                     <a class="dropdown-item"
