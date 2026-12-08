@@ -85,82 +85,117 @@ builder.Services.AddDbContext<TenantDbContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("DataBase")));
 
 // ==================== Identity ====================
+// ==================== Identity ====================
 builder.Services
     .AddIdentity<ApplicationUser, IdentityRole<int>>(options =>
     {
-        options.Password.RequiredLength = 6;
-        options.Password.RequireDigit = false;
-        options.Password.RequireLowercase = false;
-        options.Password.RequireNonAlphanumeric = false;
-        options.Password.RequireUppercase = false;
+        // Política de senhas
+        options.Password.RequiredLength = 12;
+        options.Password.RequireDigit = true;
+        options.Password.RequireLowercase = true;
+        options.Password.RequireUppercase = true;
+        options.Password.RequireNonAlphanumeric = true;
+        options.Password.RequiredUniqueChars = 4;
+
+        // Configurações de usuário
         options.User.RequireUniqueEmail = false;
         options.SignIn.RequireConfirmedAccount = false;
 
-        options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(5);
+        // Proteção contra tentativas de acesso
+        options.Lockout.DefaultLockoutTimeSpan =
+            TimeSpan.FromMinutes(15);
+
         options.Lockout.MaxFailedAccessAttempts = 5;
         options.Lockout.AllowedForNewUsers = true;
     })
     .AddEntityFrameworkStores<BancoContext>()
     .AddDefaultTokenProviders();
 
+// Validação periódica das sessões autenticadas
+builder.Services.Configure<SecurityStampValidatorOptions>(
+    options =>
+    {
+        options.ValidationInterval =
+            TimeSpan.FromMinutes(5);
+    });
+
+
+// ==================== Cookie Auth ====================
 // ==================== Cookie Auth ====================
 builder.Services.ConfigureApplicationCookie(options =>
 {
     options.Cookie.HttpOnly = true;
     options.Cookie.Name = "Pods.Auth";
     options.Cookie.SameSite = SameSiteMode.Lax;
-    options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+    options.Cookie.SecurePolicy =
+        CookieSecurePolicy.SameAsRequest;
 
-    // localhost: não definir Domain
     options.LoginPath = "/Conta/Login";
     options.AccessDeniedPath = "/Conta/AcessoNegado";
+
     options.ExpireTimeSpan = TimeSpan.FromHours(2);
     options.SlidingExpiration = true;
     options.ReturnUrlParameter = "ReturnUrl";
 
-    options.Events = new Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationEvents
+    // Preserva os eventos originais do Identity.
+    // Personaliza somente o redirecionamento de login.
+    options.Events.OnRedirectToLogin = context =>
     {
-        OnRedirectToLogin = ctx =>
+        if (IsApiOrAjax(context.Request))
         {
-            if (IsApiOrAjax(ctx.Request))
-            {
-                ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                return Task.CompletedTask;
-            }
+            context.Response.StatusCode =
+                StatusCodes.Status401Unauthorized;
 
-            ctx.Response.Redirect(ctx.RedirectUri);
-            return Task.CompletedTask;
-        },
-        OnRedirectToAccessDenied = ctx =>
-        {
-            if (IsApiOrAjax(ctx.Request))
-            {
-                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
-                return Task.CompletedTask;
-            }
-
-            ctx.Response.Redirect(ctx.RedirectUri);
             return Task.CompletedTask;
         }
+
+        context.Response.Redirect(context.RedirectUri);
+
+        return Task.CompletedTask;
     };
 
-    static bool IsApiOrAjax(HttpRequest req)
+    // Personaliza o redirecionamento de acesso negado.
+    options.Events.OnRedirectToAccessDenied = context =>
     {
-        if (req.Headers.TryGetValue("X-Requested-With", out var v) &&
-            string.Equals(v.ToString(), "XMLHttpRequest", StringComparison.OrdinalIgnoreCase))
-            return true;
+        if (IsApiOrAjax(context.Request))
+        {
+            context.Response.StatusCode =
+                StatusCodes.Status403Forbidden;
 
-        var accept = req.Headers.Accept.ToString();
+            return Task.CompletedTask;
+        }
+
+        context.Response.Redirect(context.RedirectUri);
+
+        return Task.CompletedTask;
+    };
+
+    static bool IsApiOrAjax(HttpRequest request)
+    {
+        if (request.Headers.TryGetValue(
+                "X-Requested-With", out var value) &&
+            string.Equals(
+                value.ToString(),
+                "XMLHttpRequest",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var accept = request.Headers.Accept.ToString();
+
         if (!string.IsNullOrWhiteSpace(accept) &&
-            accept.Contains("application/json", StringComparison.OrdinalIgnoreCase))
+            accept.Contains(
+                "application/json",
+                StringComparison.OrdinalIgnoreCase))
+        {
             return true;
+        }
 
-        if (req.Path.StartsWithSegments("/api"))
-            return true;
-
-        return false;
+        return request.Path.StartsWithSegments("/api");
     }
 });
+
 
 // ==================== Sessão ====================
 builder.Services.AddDistributedMemoryCache();
@@ -242,33 +277,9 @@ builder.Services.AddScoped<ITenantResolver, SubdomainTenantResolver>();
 builder.Services.AddHostedService<IdentitySeedHostedService>();
 builder.Services.AddSignalR();
 
-builder.Services.PostConfigure<IdentityOptions>(options =>
-{
-    // Segurança das senhas
-    options.Password.RequiredLength = 12;
-    options.Password.RequireDigit = true;
-    options.Password.RequireLowercase = true;
-    options.Password.RequireUppercase = true;
-    options.Password.RequireNonAlphanumeric = true;
-    options.Password.RequiredUniqueChars = 4;
 
-    // Proteção contra tentativas de acesso
-    options.Lockout.DefaultLockoutTimeSpan =
-        TimeSpan.FromMinutes(15);
-
-    options.Lockout.MaxFailedAccessAttempts = 5;
-    options.Lockout.AllowedForNewUsers = true;
-});
 
 // Validação periódica das sessões
-builder.Services.Configure<SecurityStampValidatorOptions>(
-    options =>
-    {
-        options.ValidationInterval =
-            TimeSpan.FromMinutes(5);
-    });
-
-
 var app = builder.Build();
 
 // ==================== DB Migrations ====================
