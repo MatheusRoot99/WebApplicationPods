@@ -1,9 +1,9 @@
-﻿@model WebApplicationPods.Models.UserCreateViewModel
+@model WebApplicationPods.Models.UserCreateViewModel
 
 @{
     Layout = "~/Views/Shared/_Layout.cshtml";
     ViewData["Title"] = "Criar Usuário";
-    var roles = (string[])ViewBag.Roles;
+    var roles = WebApplicationPods.Models.UserCreateViewModel.AllowedRoles;
 }
 
 <h2>Criar Usuário</h2>
@@ -49,12 +49,13 @@
     <div class="mb-3">
         <label asp-for="Role" class="form-label"></label>
         <select asp-for="Role" class="form-select">
-            <option value="">(sem perfil específico)</option>
+            <option value="">Selecione um perfil</option>
             @foreach (var r in roles)
             {
                 <option value="@r">@r</option>
             }
         </select>
+        <span asp-validation-for="Role" class="text-danger"></span>
     </div>
 
     <button class="btn btn-success">Salvar</button>
