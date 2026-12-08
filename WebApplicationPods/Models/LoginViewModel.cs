@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Mvc.ModelBinding.Validation;
+using Microsoft.AspNetCore.Mvc.ModelBinding.Validation;
 using System.ComponentModel.DataAnnotations;
 
 namespace WebApplicationPods.Models
@@ -7,17 +7,19 @@ namespace WebApplicationPods.Models
     {
         [Required(ErrorMessage = "Informe Telefone, CPF ou e-mail")]
         [Display(Name = "Telefone, CPF ou e-mail")]
-        public string TelefoneOuCpf { get; set; }
+        [StringLength(254)]
+        public string TelefoneOuCpf { get; set; } = string.Empty;
 
         [Required(ErrorMessage = "Informe a senha")]
         [DataType(DataType.Password)]
         [Display(Name = "Senha")]
-        public string Senha { get; set; }
+        [StringLength(1024)]
+        public string Senha { get; set; } = string.Empty;
 
         [Display(Name = "Lembrar-me")]
         public bool LembrarMe { get; set; }
 
         [ValidateNever]
-        public string ReturnUrl { get; set; }
+        public string? ReturnUrl { get; set; }
     }
 }

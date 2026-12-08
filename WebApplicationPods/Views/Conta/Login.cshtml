@@ -1,4 +1,6 @@
-﻿@model WebApplicationPods.Models.LoginViewModel
+@model WebApplicationPods.Models.LoginViewModel
+@inject Microsoft.AspNetCore.Hosting.IWebHostEnvironment HostEnvironment
+@using Microsoft.Extensions.Hosting
 @{
     Layout = "~/Views/Shared/_Layout.cshtml";
     ViewData["Title"] = "Login";
@@ -57,6 +59,8 @@
                     </li>
                 </ul>
 
+                @if (HostEnvironment.IsDevelopment())
+                {
                 <div class="dev-links">
                     <a href="@adminUrl"><i class="fa-solid fa-user-shield me-1"></i> Admin</a>
                     <a href="@painelUrl"><i class="fa-solid fa-store me-1"></i> Lojista</a>
@@ -67,6 +71,7 @@
                     <i class="fa-solid fa-info-circle me-1"></i>
                     Use <code>admin.lvh.me</code> ou <code>painel.lvh.me</code> no desenvolvimento.
                 </div>
+                }
             </aside>
 
             <section class="login-card">
@@ -119,11 +124,7 @@
                                 <label class="form-check-label" for="lembrar">Lembrar-me</label>
                             </div>
 
-                            <a id="forgot-link"
-                               class="muted-link disabled small"
-                               href="#"
-                               aria-disabled="true"
-                               title="Digite uma credencial válida para habilitar">
+                            <a asp-controller="Conta" asp-action="ForgotPassword" class="muted-link small">
                                 Esqueci minha senha
                             </a>
                         </div>
@@ -179,49 +180,5 @@
         })();
     </script>
 
-    <script>
-        (function(){
-          const input = document.getElementById('login-credential');
-          const forgot = document.getElementById('forgot-link');
-          const baseUrl = '@Url.Action("ForgotPassword", "Conta")';
-          const checkUrl = '@Url.Action("CheckAccount", "Conta")';
-          let timer;
 
-          function setForgot(enabled, email){
-            if(enabled){
-              forgot.classList.remove('disabled');
-              forgot.removeAttribute('aria-disabled');
-              const param = email || input.value;
-              forgot.href = baseUrl + '?email=' + encodeURIComponent(param);
-              forgot.title = 'Recuperar acesso';
-            }else{
-              forgot.classList.add('disabled');
-              forgot.setAttribute('aria-disabled','true');
-              forgot.href = '#';
-              forgot.title = 'Digite uma credencial válida para habilitar';
-            }
-          }
-
-          async function check(){
-            const val = (input.value || '').trim();
-            if(!val){ setForgot(false); return; }
-            try{
-              const r = await fetch(checkUrl + '?input=' + encodeURIComponent(val), { cache: 'no-store' });
-              if(!r.ok){ setForgot(false); return; }
-              const data = await r.json();
-              setForgot(!!data.exists, data.email);
-            }catch{
-              setForgot(false);
-            }
-          }
-
-          input.addEventListener('input', () => {
-            clearTimeout(timer);
-            timer = setTimeout(check, 250);
-          });
-          input.addEventListener('blur', check);
-
-          setForgot(false);
-        })();
-    </script>
 }

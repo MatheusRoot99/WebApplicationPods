@@ -1,9 +1,16 @@
-﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using System;
 using System.Linq;
+using System.Net;
+using System.Net.Mail;
 using System.Threading.Tasks;
 using WebApplicationPods.Models;
 using WebApplicationPods.Services.Interface;
@@ -11,276 +18,292 @@ using WebApplicationPods.ViewModels;
 
 namespace WebApplicationPods.Controllers
 {
+    [ResponseCache(Location = ResponseCacheLocation.None, NoStore = true)]
     public class ContaController : Controller
     {
+        private const string LoginInvalido = "Não foi possível entrar. Confira seus dados ou tente novamente mais tarde.";
+        private const string ResetInvalido = "Link inválido ou expirado. Solicite uma nova redefinição.";
+
         private readonly SignInManager<ApplicationUser> _signInManager;
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly IEmailSenderService _emailSender;
+        private readonly IConfiguration _configuration;
+        private readonly IWebHostEnvironment _environment;
+        private readonly ILogger<ContaController> _logger;
 
         public ContaController(
             SignInManager<ApplicationUser> signInManager,
             UserManager<ApplicationUser> userManager,
-            IEmailSenderService emailSender)
+            IEmailSenderService emailSender,
+            IConfiguration configuration,
+            IWebHostEnvironment environment,
+            ILogger<ContaController> logger)
         {
             _signInManager = signInManager;
             _userManager = userManager;
             _emailSender = emailSender;
+            _configuration = configuration;
+            _environment = environment;
+            _logger = logger;
         }
 
-        // =========================
-        // LOGIN
-        // =========================
         [HttpGet, AllowAnonymous]
         public async Task<IActionResult> Login(string? returnUrl = null)
         {
+            returnUrl = Url.IsLocalUrl(returnUrl) ? returnUrl : null;
+
             if (User.Identity?.IsAuthenticated == true)
             {
                 var user = await _userManager.GetUserAsync(User);
                 if (user != null)
                 {
                     var roles = await _userManager.GetRolesAsync(user);
-                    var isAdmin = roles.Any(r => r.Equals("Admin", StringComparison.OrdinalIgnoreCase));
-                    var isLojista = roles.Any(r => r.Equals("Lojista", StringComparison.OrdinalIgnoreCase));
-                    var isEntregador = roles.Any(r => r.Equals("Entregador", StringComparison.OrdinalIgnoreCase));
-
-                    // se estiver autenticado, mas sem role válida, derruba sessão
-                    if (!isAdmin && !isLojista && !isEntregador)
-                    {
-                        await _signInManager.SignOutAsync();
-                        HttpContext.Session.Clear();
-
-                        Response.Cookies.Delete("Pods.Auth");
-                        Response.Cookies.Delete("Pods.AntiForgery");
-                        Response.Cookies.Delete("SitePods.Session");
-
-                        TempData["Erro"] = "Sua sessão anterior não tem permissão para este portal. Faça login novamente.";
-                        ViewData["ReturnUrl"] = returnUrl;
-                        return View(new LoginViewModel { ReturnUrl = returnUrl });
-                    }
+                    if (HasPortalRole(roles))
+                        return RedirectToPortal(roles, returnUrl);
                 }
 
-                return RedirectToAppropriatePage();
+                await EncerrarSessaoAsync();
             }
 
             ViewData["ReturnUrl"] = returnUrl;
             return View(new LoginViewModel { ReturnUrl = returnUrl });
         }
 
-        [HttpPost, AllowAnonymous]
-        [ValidateAntiForgeryToken]
+        [HttpPost, AllowAnonymous, ValidateAntiForgeryToken]
+        [EnableRateLimiting("ContaLogin")]
         public async Task<IActionResult> Login(LoginViewModel vm, string? returnUrl = null)
         {
             returnUrl = !string.IsNullOrWhiteSpace(returnUrl) ? returnUrl : vm.ReturnUrl;
-            ViewData["ReturnUrl"] = returnUrl;
+            returnUrl = Url.IsLocalUrl(returnUrl) ? returnUrl : null;
             vm.ReturnUrl = returnUrl;
+            ViewData["ReturnUrl"] = returnUrl;
+            // O model binder conserva o valor original do campo oculto.
+            ModelState.Remove(nameof(LoginViewModel.ReturnUrl));
 
             if (!ModelState.IsValid)
                 return View(vm);
 
             try
             {
-                var entradaOriginal = vm.TelefoneOuCpf?.Trim() ?? string.Empty;
-                var entradaDigitos = LimparDigitos(entradaOriginal);
-                var ehEmail = IsValidEmail(entradaOriginal);
-
-                if (string.IsNullOrWhiteSpace(entradaDigitos) && !ehEmail)
-                {
-                    ModelState.AddModelError(string.Empty, "CPF/Telefone/E-mail inválido.");
-                    return View(vm);
-                }
-
-                var user = await EncontrarUsuarioPorCredencial(entradaDigitos, entradaOriginal);
+                var user = await EncontrarUsuarioPorCredencialAsync(vm.TelefoneOuCpf);
                 if (user == null)
-                {
-                    ModelState.AddModelError(string.Empty, "Usuário não encontrado.");
-                    return View(vm);
-                }
+                    return FalhaLogin(vm);
 
                 var result = await _signInManager.PasswordSignInAsync(
-                    user.UserName,
-                    vm.Senha,
-                    vm.LembrarMe,
-                    lockoutOnFailure: true
-                );
+                    user, vm.Senha, vm.LembrarMe, lockoutOnFailure: true);
 
-                if (!result.Succeeded)
-                {
-                    if (result.IsLockedOut)
-                    {
-                        ModelState.AddModelError(string.Empty, "Usuário temporariamente bloqueado. Tente novamente mais tarde.");
-                        return View(vm);
-                    }
-
-                    ModelState.AddModelError(string.Empty, "Senha inválida.");
-                    return View(vm);
-                }
-
-                var roles = await _userManager.GetRolesAsync(user);
-                var isAdmin = roles.Any(r => string.Equals(r, "Admin", StringComparison.OrdinalIgnoreCase));
-                var isLojista = roles.Any(r => string.Equals(r, "Lojista", StringComparison.OrdinalIgnoreCase));
-                var isEntregador = roles.Any(r => string.Equals(r, "Entregador", StringComparison.OrdinalIgnoreCase));
-
-                // bloqueia usuário sem perfil
-                if (!isAdmin && !isLojista && !isEntregador)
+                // MFA ainda não tem uma tela própria neste projeto.
+                // Nunca converta RequiresTwoFactor em um login completo.
+                if (result.RequiresTwoFactor)
                 {
                     await _signInManager.SignOutAsync();
-                    HttpContext.Session.Clear();
-
-                    ModelState.AddModelError(string.Empty, "Seu usuário está sem perfil de acesso (Admin/Lojista/Entregador). Fale com o administrador.");
+                    ModelState.AddModelError(string.Empty,
+                        "Esta conta exige verificação adicional. Entre em contato com o administrador.");
                     return View(vm);
                 }
 
-                // respeita returnUrl somente se for local e compatível com a role
-                if (!string.IsNullOrWhiteSpace(returnUrl) && Url.IsLocalUrl(returnUrl))
+                if (!result.Succeeded)
+                    return FalhaLogin(vm);
+
+                var roles = await _userManager.GetRolesAsync(user);
+                if (!HasPortalRole(roles))
                 {
-                    if (IsReturnUrlCompatibleWithRole(returnUrl, isAdmin, isLojista, isEntregador))
-                        return Redirect(returnUrl);
+                    await EncerrarSessaoAsync();
+                    return FalhaLogin(vm);
                 }
 
-                // fallbacks corretos
-                if (isAdmin)
-                    return RedirectToAction("Index", "Lojistas", new { area = "Admin" });
-
-                if (isLojista)
-                    return RedirectToAction("Index", "Dashboard", new { area = "PainelLojista" });
-
-                return RedirectToAction("Index", "Entregador");
+                return RedirectToPortal(roles, returnUrl);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Erro no login: {ex}");
-                ModelState.AddModelError(string.Empty, "Ocorreu um erro durante o login. Tente novamente.");
-                return View(vm);
+                // Não registrar credencial, senha, token ou mensagem de exceção.
+                _logger.LogWarning("Falha no fluxo de login. Tipo: {ExceptionType}", ex.GetType().Name);
+                await EncerrarSessaoAsync();
+                return FalhaLogin(vm);
             }
+        }
+
+        private IActionResult FalhaLogin(LoginViewModel vm)
+        {
+            ModelState.AddModelError(string.Empty, LoginInvalido);
+            return View("Login", vm);
+        }
+
+        private static bool HasPortalRole(System.Collections.Generic.IList<string> roles)
+            => roles.Any(role => role.Equals("Admin", StringComparison.OrdinalIgnoreCase)
+                              || role.Equals("Lojista", StringComparison.OrdinalIgnoreCase)
+                              || role.Equals("Entregador", StringComparison.OrdinalIgnoreCase));
+
+        private IActionResult RedirectToPortal(System.Collections.Generic.IList<string> roles, string? returnUrl)
+        {
+            var isAdmin = roles.Contains("Admin", StringComparer.OrdinalIgnoreCase);
+            var isLojista = roles.Contains("Lojista", StringComparer.OrdinalIgnoreCase);
+            var isEntregador = roles.Contains("Entregador", StringComparer.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrWhiteSpace(returnUrl) && Url.IsLocalUrl(returnUrl) &&
+                IsReturnUrlCompatibleWithRole(returnUrl, isAdmin, isLojista, isEntregador))
+            {
+                return LocalRedirect(returnUrl);
+            }
+
+            if (isAdmin)
+                return RedirectToAction("Index", "Lojistas", new { area = "Admin" });
+            if (isLojista)
+                return RedirectToAction("Index", "Dashboard", new { area = "PainelLojista" });
+            if (isEntregador)
+                return RedirectToAction("Index", "Entregador", new { area = "" });
+
+            return RedirectToAction("Index", "Home", new { area = "" });
         }
 
         private static bool IsReturnUrlCompatibleWithRole(string returnUrl, bool isAdmin, bool isLojista, bool isEntregador)
         {
-            if (string.IsNullOrWhiteSpace(returnUrl))
+            // Só a parte do caminho é utilizada para verificar o portal.
+            var path = returnUrl.Split('?', '#')[0];
+            if (!path.StartsWith("/", StringComparison.Ordinal) ||
+                path.Contains('%') || path.Contains('\\') || path.Contains("//", StringComparison.Ordinal) ||
+                path.Split('/').Any(segment => segment is "." or ".."))
                 return false;
 
-            if (!returnUrl.StartsWith("/", StringComparison.Ordinal))
-                return false;
+            static bool DentroDoPortal(string path, string prefix) =>
+                path.Equals(prefix, StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase);
 
-            if (isAdmin && returnUrl.StartsWith("/Admin", StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            if (isLojista && returnUrl.StartsWith("/PainelLojista", StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            if (isEntregador && returnUrl.StartsWith("/Entregador", StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            return false;
+            return (isAdmin && DentroDoPortal(path, "/Admin")) ||
+                   (isLojista && DentroDoPortal(path, "/PainelLojista")) ||
+                   (isEntregador && DentroDoPortal(path, "/Entregador"));
         }
 
-        private IActionResult RedirectToAppropriatePage()
-        {
-            var isAdmin = User.IsInRole("Admin");
-            var isLojista = User.IsInRole("Lojista");
-            var isEntregador = User.IsInRole("Entregador");
-
-            if (isAdmin)
-                return RedirectToAction("Index", "Lojistas", new { area = "Admin" });
-
-            if (isLojista)
-                return RedirectToAction("Index", "Dashboard", new { area = "PainelLojista" });
-
-            if (isEntregador)
-                return RedirectToAction("Index", "Entregador");
-
-            return RedirectToAction("Index", "Home");
-        }
-
-        // =========================
-        // LOGOUT
-        // =========================
-        [HttpPost]
-        [ValidateAntiForgeryToken]
+        [HttpPost, ValidateAntiForgeryToken]
         public async Task<IActionResult> Logout()
+        {
+            await EncerrarSessaoAsync();
+            return RedirectToAction("Login", "Conta", new { area = "" });
+        }
+
+        private async Task EncerrarSessaoAsync()
         {
             await _signInManager.SignOutAsync();
             HttpContext.Session.Clear();
-
             Response.Cookies.Delete("Pods.Auth");
             Response.Cookies.Delete("Pods.AntiForgery");
             Response.Cookies.Delete("SitePods.Session");
-
-            return RedirectToAction("Login", "Conta");
         }
 
-        // =========================
-        // ACESSO NEGADO + RECUPERAÇÃO
-        // =========================
         [HttpGet, AllowAnonymous]
         public IActionResult AcessoNegado() => View();
 
         [HttpGet, AllowAnonymous]
         public IActionResult ForgotPassword() => View(new ForgotPasswordViewModel());
 
-        [HttpPost, AllowAnonymous]
-        [ValidateAntiForgeryToken]
+        [HttpPost, AllowAnonymous, ValidateAntiForgeryToken]
+        [EnableRateLimiting("ContaRecuperacao")]
         public async Task<IActionResult> ForgotPassword(ForgotPasswordViewModel vm)
         {
             if (!ModelState.IsValid)
                 return View(vm);
 
-            var user = await _userManager.FindByEmailAsync(vm.Email);
-            if (user == null)
-                return View("ForgotPasswordConfirmation");
+            try
+            {
+                var user = await EncontrarEmailUnicoAsync(vm.Email);
+                // Um endereço não confirmado ou ambíguo não comprova a titularidade.
+                if (user != null && !string.IsNullOrWhiteSpace(user.Email) &&
+                    await _userManager.IsEmailConfirmedAsync(user))
+                {
+                    var token = await _userManager.GeneratePasswordResetTokenAsync(user);
+                    var link = CriarLinkRedefinicao(user.Email, token);
+                    if (link != null)
+                    {
+                        var safeName = WebUtility.HtmlEncode(user.Nome);
+                        var safeLink = WebUtility.HtmlEncode(link);
+                        await _emailSender.SendAsync(user.Email, "Redefinição de senha",
+                            $"<p>Olá {safeName},</p><p>Para redefinir sua senha, utilize o link:</p>" +
+                            $"<p><a href=\"{safeLink}\">Redefinir senha</a></p>" +
+                            "<p>Se não solicitou esta alteração, ignore este e-mail.</p>");
+                    }
+                    else
+                    {
+                        _logger.LogWarning("Recuperação indisponível: configure Auth:PublicBaseUrl com uma origem confiável.");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Falha na solicitação de recuperação. Tipo: {ExceptionType}", ex.GetType().Name);
+            }
 
-            var token = await _userManager.GeneratePasswordResetTokenAsync(user);
-            var link = Url.Action("ResetPassword", "Conta", new { email = vm.Email, token }, Request.Scheme);
-
-            await _emailSender.SendAsync(
-                vm.Email,
-                "Redefinição de Senha",
-                $"<p>Olá {user.Nome},</p><p>Para redefinir sua senha, clique no link abaixo:</p><p><a href=\"{link}\">Redefinir Senha</a></p>"
-            );
-
-            return View("ForgotPasswordConfirmation");
+            // Mesma resposta para conta inexistente, não confirmada, duplicada ou falha de envio.
+            return RedirectToAction(nameof(ForgotPasswordConfirmation));
         }
 
-        [HttpGet, AllowAnonymous]
-        public async Task<IActionResult> CheckAccount(string input)
+        private string? CriarLinkRedefinicao(string email, string token)
         {
-            if (string.IsNullOrWhiteSpace(input))
-                return Json(new { exists = false });
+            var configured = _configuration["Auth:PublicBaseUrl"];
+            if (!Uri.TryCreate(configured, UriKind.Absolute, out var origin) ||
+                !string.IsNullOrEmpty(origin.UserInfo) || !string.IsNullOrEmpty(origin.Query) ||
+                !string.IsNullOrEmpty(origin.Fragment) || origin.AbsolutePath != "/")
+                return null;
 
-            var entradaDigitos = new string(input.Where(char.IsDigit).ToArray());
+            var isHttps = origin.Scheme == Uri.UriSchemeHttps;
+            var isLocalHttp = _environment.IsDevelopment() && origin.IsLoopback &&
+                              origin.Scheme == Uri.UriSchemeHttp;
+            if (!isHttps && !isLocalHttp)
+                return null;
 
-            var user = await _userManager.Users.FirstOrDefaultAsync(u =>
-                   u.CPF == entradaDigitos
-                || u.PhoneNumber == entradaDigitos
-                || u.Email == input);
+            var path = Url.Action(nameof(ResetPassword), "Conta", new { area = "", email, token });
+            if (string.IsNullOrWhiteSpace(path) || !Url.IsLocalUrl(path) || !path.StartsWith('/'))
+                return null;
 
-            return Json(new { exists = user != null, email = user?.Email ?? input });
+            // Não usar Request.Host nem Request.Scheme para formar o domínio do link.
+            return origin.GetLeftPart(UriPartial.Authority) + path;
         }
 
         [HttpGet, AllowAnonymous]
         public IActionResult ForgotPasswordConfirmation() => View();
 
         [HttpGet, AllowAnonymous]
-        public IActionResult ResetPassword(string email, string token)
-            => View(new ResetPasswordViewModel { Email = email, Token = token });
+        public IActionResult ResetPassword(string? email, string? token)
+        {
+            Response.Headers["Referrer-Policy"] = "no-referrer";
+            if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(token))
+                return RedirectToAction(nameof(ForgotPassword));
 
-        [HttpPost, AllowAnonymous]
-        [ValidateAntiForgeryToken]
+            return View(new ResetPasswordViewModel { Email = email, Token = token });
+        }
+
+        [HttpPost, AllowAnonymous, ValidateAntiForgeryToken]
+        [EnableRateLimiting("ContaRecuperacao")]
         public async Task<IActionResult> ResetPassword(ResetPasswordViewModel vm)
         {
+            Response.Headers["Referrer-Policy"] = "no-referrer";
             if (!ModelState.IsValid)
                 return View(vm);
 
-            var user = await _userManager.FindByEmailAsync(vm.Email);
-            if (user == null)
-                return RedirectToAction("ResetPasswordConfirmation");
+            var user = await EncontrarEmailUnicoAsync(vm.Email);
+            if (user == null || !await _userManager.IsEmailConfirmedAsync(user))
+            {
+                ModelState.AddModelError(string.Empty, ResetInvalido);
+                return View(vm);
+            }
 
             var result = await _userManager.ResetPasswordAsync(user, vm.Token, vm.Password);
             if (result.Succeeded)
-                return RedirectToAction("ResetPasswordConfirmation");
+                return RedirectToAction(nameof(ResetPasswordConfirmation));
 
-            foreach (var e in result.Errors)
-                ModelState.AddModelError("", e.Description);
+            // Nunca devolver detalhes do token ou do estado da conta.
+            if (result.Errors.Any(e => e.Code == nameof(IdentityErrorDescriber.InvalidToken)))
+            {
+                ModelState.AddModelError(string.Empty, ResetInvalido);
+                return View(vm);
+            }
+
+            // Somente as mensagens da política de senha são relevantes para o formulário.
+            var passwordErrors = result.Errors.Where(e => e.Code.StartsWith("Password", StringComparison.Ordinal)).ToList();
+            if (passwordErrors.Count == 0)
+                ModelState.AddModelError(string.Empty, ResetInvalido);
+            else
+                foreach (var error in passwordErrors)
+                    ModelState.AddModelError(nameof(vm.Password), error.Description);
 
             return View(vm);
         }
@@ -288,55 +311,61 @@ namespace WebApplicationPods.Controllers
         [HttpGet, AllowAnonymous]
         public IActionResult ResetPasswordConfirmation() => View();
 
-        // =========================
-        // HELPERS
-        // =========================
-        private async Task<ApplicationUser?> EncontrarUsuarioPorCredencial(string entradaDigitos, string entradaOriginal)
+        private async Task<ApplicationUser?> EncontrarEmailUnicoAsync(string? email)
         {
-            if (!string.IsNullOrWhiteSpace(entradaDigitos) && entradaDigitos.Length == 11)
-            {
-                var userCpf = await _userManager.Users.FirstOrDefaultAsync(u => u.CPF == entradaDigitos);
-                if (userCpf != null) return userCpf;
-            }
+            email = email?.Trim();
+            if (string.IsNullOrWhiteSpace(email) || email.Length > 254 || !IsValidEmail(email))
+                return null;
 
-            if (!string.IsNullOrWhiteSpace(entradaDigitos) && entradaDigitos.Length >= 10)
-            {
-                var userPhone = await _userManager.Users.FirstOrDefaultAsync(u => u.PhoneNumber == entradaDigitos);
-                if (userPhone != null) return userPhone;
-            }
+            var normalized = _userManager.NormalizeEmail(email);
+            if (string.IsNullOrEmpty(normalized))
+                return null;
 
-            if (IsValidEmail(entradaOriginal))
-            {
-                var userEmail = await _userManager.Users.FirstOrDefaultAsync(u =>
-                    u.Email != null && u.Email.Equals(entradaOriginal, StringComparison.OrdinalIgnoreCase));
-                if (userEmail != null) return userEmail;
-            }
+            // RequireUniqueEmail está desativado no projeto atual. Não escolher uma conta arbitrariamente.
+            var matches = await _userManager.Users
+                .Where(u => u.NormalizedEmail == normalized)
+                .Take(2)
+                .ToListAsync(HttpContext.RequestAborted);
 
-            return await _userManager.FindByNameAsync(entradaOriginal);
+            return matches.Count == 1 ? matches[0] : null;
         }
 
-        private static string LimparDigitos(string input)
+        private async Task<ApplicationUser?> EncontrarUsuarioPorCredencialAsync(string? value)
         {
-            if (string.IsNullOrWhiteSpace(input))
-                return string.Empty;
+            value = value?.Trim();
+            if (string.IsNullOrWhiteSpace(value) || value.Length > 254)
+                return null;
 
-            return new string(input.Where(char.IsDigit).ToArray());
+            // Primeiro e-mail; dígitos presentes em um e-mail não são CPF ou telefone.
+            if (IsValidEmail(value))
+                return await EncontrarEmailUnicoAsync(value);
+
+            if (value.Any(c => !(c >= '0' && c <= '9') &&
+                               c != '.' && c != '-' && c != '(' && c != ')' && c != '+' && !char.IsWhiteSpace(c)))
+                return null;
+
+            var digits = new string(value.Where(c => c >= '0' && c <= '9').ToArray());
+            var phone = digits;
+            if ((phone.Length is 12 or 13) && phone.StartsWith("55", StringComparison.Ordinal))
+                phone = phone[2..];
+
+            var isCpf = digits.Length == 11;
+            var isPhone = phone.Length is 10 or 11;
+            if (!isCpf && !isPhone)
+                return null;
+
+            // CPF e telefone podem coincidir entre contas diferentes: nesse caso, não autenticar.
+            var matches = await _userManager.Users
+                .Where(u => (isCpf && u.CPF == digits) ||
+                            (isPhone && (u.PhoneNumber == phone || u.PhoneNumber == "55" + phone || u.PhoneNumber == "+55" + phone)))
+                .Take(2)
+                .ToListAsync(HttpContext.RequestAborted);
+
+            return matches.Count == 1 ? matches[0] : null;
         }
 
-        private static bool IsValidEmail(string email)
-        {
-            if (string.IsNullOrWhiteSpace(email))
-                return false;
-
-            try
-            {
-                var addr = new System.Net.Mail.MailAddress(email);
-                return addr.Address == email;
-            }
-            catch
-            {
-                return false;
-            }
-        }
+        private static bool IsValidEmail(string value) =>
+            MailAddress.TryCreate(value, out var address) &&
+            address.Address.Equals(value, StringComparison.OrdinalIgnoreCase);
     }
 }
