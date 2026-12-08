@@ -232,8 +232,26 @@ namespace WebApplicationPods.Areas.PainelLojista.Controllers
                 entregador.Usuario.Nome = vm.Nome.Trim();
                 entregador.Usuario.CPF = cpf;
                 entregador.Usuario.PhoneNumber = phone;
-                entregador.Usuario.Email = string.IsNullOrWhiteSpace(vm.Email) ? null : vm.Email.Trim();
+
+                var novoEmail = string.IsNullOrWhiteSpace(vm.Email)
+                    ? null
+                    : vm.Email.Trim();
+
+                if (!string.Equals(
+                        entregador.Usuario.Email,
+                        novoEmail,
+                        StringComparison.Ordinal))
+                {
+                    entregador.Usuario.Email = novoEmail;
+
+                    entregador.Usuario.EmailConfirmed = false;
+
+                    entregador.Usuario.SecurityStamp =
+                        Guid.NewGuid().ToString();
+                }
+
                 entregador.Usuario.LojaId = lojaId;
+
 
                 var updateUserResult = await _userManager.UpdateAsync(entregador.Usuario);
                 if (!updateUserResult.Succeeded)

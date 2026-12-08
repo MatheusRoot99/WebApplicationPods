@@ -197,6 +197,23 @@
                                         else
                                         {
                                             <li><a class="dropdown-item" asp-controller="Cliente" asp-action="Perfil"><i class="fas fa-user me-2"></i>Perfil</a></li>
+                                            @if (User.IsInRole("Admin") ||
+                                                                                User.IsInRole("Lojista") ||
+                                                                                User.IsInRole("Entregador"))
+                                            {
+                                                <li>
+                                                    <a class="dropdown-item"
+                                                       asp-area=""
+                                                       asp-controller="ContaEmail"
+                                                       asp-action="Index">
+
+                                                        <i class="fa-solid fa-shield-halved me-2"></i>
+                                                        Segurança da conta
+
+                                                    </a>
+                                                </li>
+                                            }
+
                                             <li>
                                                 <form asp-controller="Conta" asp-action="Logout" method="post" class="px-3">
                                                     @Html.AntiForgeryToken()

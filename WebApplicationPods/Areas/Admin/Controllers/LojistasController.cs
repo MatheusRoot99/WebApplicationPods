@@ -146,14 +146,33 @@ namespace WebApplicationPods.Areas.Admin.Controllers
             u.Nome = vm.Nome;
             u.CPF = cpf;
             u.PhoneNumber = phone;
-            u.Email = vm.Email;
+
+            var novoEmail = string.IsNullOrWhiteSpace(vm.Email)
+                ? null
+                : vm.Email.Trim();
+
+            if (!string.Equals(
+                    u.Email,
+                    novoEmail,
+                    StringComparison.Ordinal))
+            {
+                u.Email = novoEmail;
+                u.EmailConfirmed = false;
+                u.SecurityStamp = Guid.NewGuid().ToString();
+            }
 
             var res = await _userManager.UpdateAsync(u);
+
             if (!res.Succeeded)
             {
-                foreach (var e in res.Errors) ModelState.AddModelError("", e.Description);
+                foreach (var e in res.Errors)
+                {
+                    ModelState.AddModelError("", e.Description);
+                }
+
                 return View(vm);
             }
+
 
             TempData["Sucesso"] = "Lojista atualizado.";
             return RedirectToAction(nameof(Index));

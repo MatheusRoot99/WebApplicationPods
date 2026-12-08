@@ -1,0 +1,150 @@
+﻿@model WebApplicationPods.ViewModels.ConfirmacaoEmailViewModel
+
+@{
+    Layout = null;
+}
+
+<!DOCTYPE html>
+
+<html lang="pt-BR">
+
+<head>
+
+    <meta charset="utf-8" />
+
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1" />
+
+    <meta name="referrer"
+          content="no-referrer" />
+
+    <title>Confirmar e-mail — Conveniência</title>
+
+    <style>
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: grid;
+            place-items: center;
+            padding: 20px;
+            background: #f4f5f9;
+            color: #202332;
+            font: 16px system-ui, sans-serif;
+        }
+
+        main {
+            background: white;
+            width: min(100%, 480px);
+            border: 1px solid #e0e2ea;
+            border-radius: 16px;
+            padding: 30px;
+            box-shadow: 0 10px 32px #20233212;
+        }
+
+        h1 {
+            font-size: 24px;
+            margin: 0 0 14px;
+        }
+
+        p {
+            line-height: 1.5;
+        }
+
+        button, a {
+            display: block;
+            width: 100%;
+            padding: 12px;
+            border-radius: 8px;
+            text-align: center;
+            font: inherit;
+            text-decoration: none;
+            margin-top: 16px;
+        }
+
+        button {
+            border: 0;
+            background: #5b36cc;
+            color: white;
+            cursor: pointer;
+        }
+
+        a {
+            border: 1px solid #c6c8d2;
+            color: #39258c;
+        }
+
+        :focus-visible {
+            outline: 3px solid #2575fc;
+            outline-offset: 3px;
+        }
+
+    </style>
+
+</head>
+
+<body>
+
+    <main>
+
+        <h1>
+            @(Model.Confirmado
+                        ? "E-mail confirmado"
+                        : "Confirmação de e-mail")
+        </h1>
+
+        @if (Model.ExibirFormulario)
+        {
+            <p>
+                Pressione o botão abaixo para confirmar
+                seu endereço de e-mail.
+            </p>
+
+            <form asp-controller="ContaEmail"
+                  asp-action="ConfirmarPost"
+                  asp-area=""
+                  method="post"
+                  asp-antiforgery="true">
+
+                <input type="hidden"
+                       name="userId"
+                       value="@Model.UserId" />
+
+                <input type="hidden"
+                       name="email"
+                       value="@Model.Email" />
+
+                <input type="hidden"
+                       name="token"
+                       value="@Model.Token" />
+
+                <button type="submit">
+                    Confirmar meu e-mail
+                </button>
+
+            </form>
+        }
+        else
+        {
+            <p role="status">
+                @Model.Mensagem
+            </p>
+        }
+
+        <a asp-controller="Conta"
+           asp-action="Login"
+           asp-area="">
+
+            Voltar ao login
+
+        </a>
+
+    </main>
+
+</body>
+
+</html>

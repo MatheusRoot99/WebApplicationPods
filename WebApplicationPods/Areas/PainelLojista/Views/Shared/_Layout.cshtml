@@ -316,16 +316,39 @@
             </nav>
 
             <div class="pl-sidebar-footer">
+
                 @if (User?.Identity?.IsAuthenticated == true)
                 {
-                    <form asp-area="" asp-controller="Conta" asp-action="Logout" method="post">
+                    <a asp-area=""
+                       asp-controller="ContaEmail"
+                       asp-action="Index"
+                       class="btn btn-outline-light w-100 btn-sm mb-2">
+
+                        <i class="fa-solid fa-shield-halved me-1"></i>
+                        Segurança da conta
+
+                    </a>
+
+                    <form asp-area=""
+                          asp-controller="Conta"
+                          asp-action="Logout"
+                          method="post">
+
                         @Html.AntiForgeryToken()
-                        <button class="btn btn-outline-light w-100 btn-sm" type="submit">
-                            <i class="fa-solid fa-arrow-right-from-bracket me-1"></i> Sair
+
+                        <button class="btn btn-outline-light w-100 btn-sm"
+                                type="submit">
+
+                            <i class="fa-solid fa-arrow-right-from-bracket me-1"></i>
+                            Sair
+
                         </button>
+
                     </form>
                 }
+
             </div>
+
         </aside>
 
         <div class="pl-main">

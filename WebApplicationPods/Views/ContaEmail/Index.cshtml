@@ -1,0 +1,104 @@
+﻿@model WebApplicationPods.ViewModels.SegurancaEmailViewModel
+
+@{
+    Layout = "~/Views/Shared/_Layout.cshtml";
+
+    ViewData["Title"] = "Segurança da conta";
+    ViewData["HideChrome"] = true;
+    ViewData["BodyClass"] = "auth-page";
+}
+
+<div class="container py-4" style="max-width: 620px;">
+
+    <div class="card shadow-sm border-0 rounded-3">
+
+        <div class="card-body p-4">
+
+            <h1 class="h4 mb-2">
+                <i class="fa-solid fa-shield-halved me-2"></i>
+                Segurança da conta
+            </h1>
+
+            <p class="text-muted">
+                Confirme seu e-mail para habilitar a recuperação de senha.
+            </p>
+
+            @if (TempData["EmailErro"] is string erro)
+            {
+                <div class="alert alert-danger" role="alert">
+                    @erro
+                </div>
+            }
+
+            @if (TempData["EmailSucesso"] is string sucesso)
+            {
+                <div class="alert alert-success" role="status">
+                    @sucesso
+                </div>
+            }
+
+            <div class="border rounded p-3 mb-3">
+
+                <small class="text-muted d-block mb-1">
+                    E-mail cadastrado
+                </small>
+
+                <div class="fw-semibold text-break">
+                    @(Model.Email ?? "Não cadastrado")
+                </div>
+
+                @if (Model.Confirmado)
+                {
+                    <span class="badge bg-success mt-2">
+                        Confirmado
+                    </span>
+                }
+                else
+                {
+                    <span class="badge bg-warning text-dark mt-2">
+                        Não confirmado
+                    </span>
+                }
+
+            </div>
+
+            @if (Model.EmailIndisponivel)
+            {
+                <p class="text-muted">
+                    O e-mail deve ser válido e exclusivo.
+                    Procure o responsável pela conta para corrigir o cadastro.
+                </p>
+            }
+
+            @if (Model.PodeEnviar)
+            {
+                <form asp-controller="ContaEmail"
+                      asp-action="Enviar"
+                      asp-area=""
+                      method="post"
+                      asp-antiforgery="true">
+
+                    <button type="submit"
+                            class="btn btn-primary w-100">
+
+                        Enviar e-mail de confirmação
+
+                    </button>
+
+                </form>
+            }
+
+            <a asp-controller="Conta"
+               asp-action="Login"
+               asp-area=""
+               class="btn btn-outline-secondary mt-3 w-100">
+
+                Voltar ao painel
+
+            </a>
+
+        </div>
+
+    </div>
+
+</div>
