@@ -22,7 +22,23 @@ using WebApplicationPods.Services.Interface;
 using WebApplicationPods.Services.service;
 using WebApplicationPods.Options;
 
-var builder = WebApplication.CreateBuilder(args);
+var provisionAdmin = args.Any(arg =>
+    string.Equals(
+        arg,
+        "--provision-admin",
+        StringComparison.Ordinal));
+
+if (provisionAdmin && args.Length != 1)
+{
+    Console.Error.WriteLine(
+        "Execute --provision-admin sem argumentos adicionais.");
+
+    Environment.ExitCode = 1;
+    return;
+}
+
+var builder = WebApplication.CreateBuilder(
+    provisionAdmin ? Array.Empty<string>() : args);
 
 // ==================== MODO LOCALHOST ====================
 var LOCALHOST_ONLY = true;
@@ -311,6 +327,22 @@ builder.Services.AddSignalR();
 
 // Validação periódica das sessões
 var app = builder.Build();
+
+// ==================== Provisionamento administrativo ====================
+if (provisionAdmin)
+{
+    try
+    {
+        Environment.ExitCode =
+            await AdminProvisioningCommand.RunAsync(app.Services);
+    }
+    finally
+    {
+        await app.DisposeAsync();
+    }
+
+    return;
+}
 
 // ==================== DB Migrations ====================
 using (var scope = app.Services.CreateScope())
