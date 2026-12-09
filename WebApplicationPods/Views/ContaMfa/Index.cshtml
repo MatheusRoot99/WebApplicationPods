@@ -25,6 +25,31 @@
                 Adicione uma camada extra de proteção à sua conta.
             </p>
 
+            @if (User.IsInRole("Admin") && !Model.Ativado)
+            {
+                <div class="alert alert-warning" role="alert">
+
+                    <div class="fw-semibold mb-2">
+
+                        <i class="fa-solid fa-shield-halved me-2"></i>
+
+                        Configuração de segurança obrigatória
+
+                    </div>
+
+                    Para acessar o painel administrativo, você precisa
+                    configurar a autenticação em dois fatores.
+
+                    <div class="mt-2">
+
+                        Utilize um aplicativo autenticador e guarde seus
+                        códigos de recuperação em um local seguro.
+
+                    </div>
+
+                </div>
+            }
+
             @if (TempData["MfaErro"] is string erro)
             {
                 <div class="alert alert-danger">
@@ -217,14 +242,35 @@
                 </form>
             }
 
-            <a asp-controller="ContaEmail"
-               asp-action="Index"
-               asp-area=""
-               class="btn btn-outline-secondary w-100 mt-3">
+            @if (!User.IsInRole("Admin") || Model.Ativado)
+            {
+                <a asp-controller="ContaEmail"
+                   asp-action="Index"
+                   asp-area=""
+                   class="btn btn-outline-secondary w-100 mt-3">
 
-                Voltar à segurança da conta
+                    Voltar à segurança da conta
 
-            </a>
+                </a>
+            }
+
+            <form asp-controller="Conta"
+                  asp-action="Logout"
+                  asp-area=""
+                  asp-antiforgery="true"
+                  method="post"
+                  class="mt-3">
+
+                <button type="submit"
+                        class="btn btn-outline-danger w-100">
+
+                    <i class="fa-solid fa-arrow-right-from-bracket me-2"></i>
+
+                    Sair da conta
+
+                </button>
+
+            </form>
 
         </div>
 

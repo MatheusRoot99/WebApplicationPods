@@ -21,6 +21,11 @@ using WebApplicationPods.Services;
 using WebApplicationPods.Services.Interface;
 using WebApplicationPods.Services.service;
 using WebApplicationPods.Options;
+using System.Security.Claims;
+
+// ==========================================
+// COMANDOS ADMINISTRATIVOS
+// ==========================================
 
 var provisionAdmin = args.Any(arg =>
     string.Equals(
@@ -28,17 +33,30 @@ var provisionAdmin = args.Any(arg =>
         "--provision-admin",
         StringComparison.Ordinal));
 
-if (provisionAdmin && args.Length != 1)
+var recoverAdminMfa = args.Any(arg =>
+    string.Equals(
+        arg,
+        "--recover-admin-mfa",
+        StringComparison.Ordinal));
+
+var administrativeCommand =
+    provisionAdmin || recoverAdminMfa;
+
+if (administrativeCommand && args.Length != 1)
 {
     Console.Error.WriteLine(
-        "Execute --provision-admin sem argumentos adicionais.");
+        "Execute apenas um comando administrativo, " +
+        "sem argumentos adicionais.");
 
     Environment.ExitCode = 1;
+
     return;
 }
 
 var builder = WebApplication.CreateBuilder(
-    provisionAdmin ? Array.Empty<string>() : args);
+    administrativeCommand
+        ? Array.Empty<string>()
+        : args);
 
 // ==================== MODO LOCALHOST ====================
 var LOCALHOST_ONLY = true;
@@ -163,6 +181,56 @@ builder.Services.Configure<SecurityStampValidatorOptions>(
     {
         options.ValidationInterval =
             TimeSpan.FromMinutes(5);
+
+        options.OnRefreshingPrincipal = context =>
+        {
+            var principalAtual = context.CurrentPrincipal;
+            var novoPrincipal = context.NewPrincipal;
+
+            if (novoPrincipal == null)
+                return Task.CompletedTask;
+
+            // O método de autenticação deve vir da sessão,
+            // e não de uma informação arbitrária do cadastro.
+            foreach (var identity in novoPrincipal.Identities)
+            {
+                var claims = identity.FindAll("amr").ToArray();
+
+                foreach (var claim in claims)
+                {
+                    identity.RemoveClaim(claim);
+                }
+            }
+
+            var usuarioAtual = principalAtual?
+                .FindFirst(ClaimTypes.NameIdentifier)?.Value;
+
+            var novoUsuario = novoPrincipal
+                .FindFirst(ClaimTypes.NameIdentifier)?.Value;
+
+            // Preserva o método de autenticação somente
+            // quando a sessão pertence ao mesmo usuário.
+            if (!string.IsNullOrWhiteSpace(usuarioAtual) &&
+                string.Equals(
+                    usuarioAtual,
+                    novoUsuario,
+                    StringComparison.Ordinal) &&
+                novoPrincipal.Identity is ClaimsIdentity novaIdentity)
+            {
+                if (principalAtual!.HasClaim("amr", "mfa"))
+                {
+                    novaIdentity.AddClaim(
+                        new Claim("amr", "mfa"));
+                }
+                else if (principalAtual.HasClaim("amr", "pwd"))
+                {
+                    novaIdentity.AddClaim(
+                        new Claim("amr", "pwd"));
+                }
+            }
+
+            return Task.CompletedTask;
+        };
     });
 
 
@@ -324,17 +392,37 @@ builder.Services.AddHostedService<IdentitySeedHostedService>();
 builder.Services.AddSignalR();
 
 
+// Redirecionamento HTTPS no desenvolvimento
+if (builder.Environment.IsDevelopment())
+{
+    builder.Services.AddHttpsRedirection(options =>
+    {
+        options.HttpsPort = 44321;
 
+        options.RedirectStatusCode =
+            StatusCodes.Status307TemporaryRedirect;
+    });
+}
 // Validação periódica das sessões
 var app = builder.Build();
 
 // ==================== Provisionamento administrativo ====================
-if (provisionAdmin)
+if (administrativeCommand)
 {
     try
     {
-        Environment.ExitCode =
-            await AdminProvisioningCommand.RunAsync(app.Services);
+        if (provisionAdmin)
+        {
+            Environment.ExitCode =
+                await AdminProvisioningCommand.RunAsync(
+                    app.Services);
+        }
+        else if (recoverAdminMfa)
+        {
+            Environment.ExitCode =
+                await AdminMfaRecoveryCommand.RunAsync(
+                    app.Services);
+        }
     }
     finally
     {
@@ -366,7 +454,7 @@ else
 
 // para localhost também pode usar HTTPS se estiver configurado
 //app.UseHttpsRedirection();
-
+app.UseHttpsRedirection();
 app.UseStaticFiles();
 app.UseRouting();
 app.UseRateLimiter();
@@ -375,6 +463,9 @@ app.UseSession();
 app.UseMiddleware<ClienteAutoLoginMiddleware>();
 
 app.UseAuthentication();
+
+// Exige MFA para sessões administrativas.
+app.UseMiddleware<AdminMfaMiddleware>();
 
 // localhost only: desliga middlewares de subdomínio
 if (!LOCALHOST_ONLY)

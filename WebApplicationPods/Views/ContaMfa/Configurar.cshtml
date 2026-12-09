@@ -119,6 +119,20 @@
 
         <h1>Configurar autenticador</h1>
 
+        @if (ViewData["MfaErro"] is string erro)
+        {
+            <div style="background:#fee2e2;
+                    color:#991b1b;
+                    padding:15px;
+                    border-radius:8px;
+                    margin:15px 0;"
+                 role="alert">
+
+                @erro
+
+            </div>
+        }
+
         <p>
             Abra seu aplicativo autenticador e escaneie
             o QR Code abaixo.
