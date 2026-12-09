@@ -66,10 +66,16 @@ namespace WebApplicationPods.Controllers
         [EnableRateLimiting("ContaRecuperacao")]
         public async Task<IActionResult> Configurar(string? senha)
         {
-            var user = await _userManager.GetUserAsync(User);
+            var user = await _signInManager.ValidateSecurityStampAsync(User);
 
             if (user == null)
-                return Challenge();
+            {
+                await _signInManager.SignOutAsync();
+
+                HttpContext.Session.Clear();
+
+                return RedirectToAction("Login", "Conta");
+            }
 
             // Nunca revelar a chave de um autenticador ativo.
             if (await _userManager.GetTwoFactorEnabledAsync(user))
@@ -149,10 +155,16 @@ namespace WebApplicationPods.Controllers
             string? senha,
             string? codigo)
         {
-            var user = await _userManager.GetUserAsync(User);
+            var user = await _signInManager.ValidateSecurityStampAsync(User);
 
             if (user == null)
-                return Challenge();
+            {
+                await _signInManager.SignOutAsync();
+
+                HttpContext.Session.Clear();
+
+                return RedirectToAction("Login", "Conta");
+            }
 
             if (await _userManager.GetTwoFactorEnabledAsync(user))
                 return RedirectToAction(nameof(Index));
@@ -190,6 +202,8 @@ namespace WebApplicationPods.Controllers
 
             if (!codigoValido)
             {
+                await RegistrarFalhaMfaAsync(user);
+
                 return Falha(
                     "Código inválido. Confira o autenticador " +
                     "e tente novamente.");
@@ -236,6 +250,14 @@ namespace WebApplicationPods.Controllers
                         "Não foi possível gerar os códigos de recuperação.");
                 }
 
+                var resetResult = await _userManager.ResetAccessFailedCountAsync(user);
+
+                if (!resetResult.Succeeded)
+                {
+                    return Falha(
+                        "Não foi possível concluir a ativação.");
+                }
+
                 await transaction.CommitAsync();
             }
 
@@ -252,12 +274,125 @@ namespace WebApplicationPods.Controllers
         }
 
         // ==========================================
+        // RENOVAR CÓDIGOS DE RECUPERAÇÃO
+        // ==========================================
+
+        [HttpPost("RenovarCodigos")]
+        [ValidateAntiForgeryToken]
+        [EnableRateLimiting("ContaLogin")]
+        public async Task<IActionResult> RenovarCodigos(
+            [FromForm] string? senha,
+            [FromForm] string? codigo)
+        {
+            Response.Headers["Referrer-Policy"] = "no-referrer";
+
+            var user = await _signInManager
+                .ValidateSecurityStampAsync(User);
+
+            if (user == null)
+            {
+                await _signInManager.SignOutAsync();
+
+                HttpContext.Session.Clear();
+
+                return RedirectToAction("Login", "Conta");
+            }
+
+            if (!await _userManager.GetTwoFactorEnabledAsync(user))
+            {
+                return Falha(
+                    "A autenticação em dois fatores não está ativa.");
+            }
+
+            if (!await ValidarSenhaAsync(user, senha))
+            {
+                return Falha(
+                    "Não foi possível validar suas credenciais.");
+            }
+
+            var codigoNormalizado = (codigo ?? string.Empty)
+                .Trim()
+                .Replace(" ", "")
+                .Replace("-", "");
+
+            if (codigoNormalizado.Length != 6 ||
+                !codigoNormalizado.All(c => c >= '0' && c <= '9'))
+            {
+                return Falha(
+                    "Informe um código válido de seis dígitos.");
+            }
+
+            var codigoValido =
+                await _userManager.VerifyTwoFactorTokenAsync(
+                    user,
+                    _userManager.Options.Tokens.AuthenticatorTokenProvider,
+                    codigoNormalizado);
+
+            if (!codigoValido)
+            {
+                await RegistrarFalhaMfaAsync(user);
+
+                return Falha(
+                    "Código inválido ou expirado.");
+            }
+
+            string[] novosCodigos;
+
+            await using (var transaction =
+                await _db.Database.BeginTransactionAsync())
+            {
+                var recoveryCodes = await _userManager
+                    .GenerateNewTwoFactorRecoveryCodesAsync(user, 10);
+
+                novosCodigos = recoveryCodes?.ToArray()
+                    ?? Array.Empty<string>();
+
+                if (novosCodigos.Length != 10)
+                {
+                    return Falha(
+                        "Não foi possível gerar novos códigos.");
+                }
+
+                var resetResult =
+                    await _userManager.ResetAccessFailedCountAsync(user);
+
+                if (!resetResult.Succeeded)
+                {
+                    return Falha(
+                        "Não foi possível concluir a operação.");
+                }
+
+                var stampResult =
+                    await _userManager.UpdateSecurityStampAsync(user);
+
+                if (!stampResult.Succeeded)
+                {
+                    return Falha(
+                        "Não foi possível atualizar a segurança da conta.");
+                }
+
+                await transaction.CommitAsync();
+            }
+
+            await _signInManager.ForgetTwoFactorClientAsync();
+
+            await _signInManager.SignOutAsync();
+
+            HttpContext.Session.Clear();
+
+            ViewData["CodigosRenovados"] = true;
+
+            return View("CodigosRecuperacao", novosCodigos);
+        }
+
+
+        // ==========================================
         // MÉTODOS AUXILIARES
         // ==========================================
 
         private async Task<bool> ValidarSenhaAsync(
-            ApplicationUser user,
-            string? senha)
+    ApplicationUser user,
+    string? senha)
         {
             if (string.IsNullOrWhiteSpace(senha) ||
                 senha.Length > 1024)
@@ -265,14 +400,59 @@ namespace WebApplicationPods.Controllers
                 return false;
             }
 
-            var resultado =
-                await _signInManager.CheckPasswordSignInAsync(
-                    user,
-                    senha,
-                    lockoutOnFailure: true);
+            if (!await _signInManager.CanSignInAsync(user))
+            {
+                return false;
+            }
 
-            return resultado.Succeeded;
+            if (!await _userManager.GetLockoutEnabledAsync(user))
+            {
+                var resultado =
+                    await _userManager.SetLockoutEnabledAsync(
+                        user, true);
+
+                if (!resultado.Succeeded)
+                    return false;
+            }
+
+            if (await _userManager.IsLockedOutAsync(user))
+            {
+                return false;
+            }
+
+            var senhaValida =
+                await _userManager.CheckPasswordAsync(
+                    user, senha);
+
+            if (!senhaValida)
+            {
+                await RegistrarFalhaMfaAsync(user);
+
+                return false;
+            }
+
+            // Não reinicia o contador neste momento.
+            // A operação ainda precisa validar o autenticador.
+
+            return true;
         }
+
+        private async Task RegistrarFalhaMfaAsync(ApplicationUser user)
+        {
+            var resultado =
+                await _userManager.AccessFailedAsync(user);
+
+            if (!resultado.Succeeded ||
+                await _userManager.IsLockedOutAsync(user))
+            {
+                await _signInManager.ForgetTwoFactorClientAsync();
+
+                await _signInManager.SignOutAsync();
+
+                HttpContext.Session.Clear();
+            }
+        }
+
 
         private IActionResult Falha(string mensagem)
         {

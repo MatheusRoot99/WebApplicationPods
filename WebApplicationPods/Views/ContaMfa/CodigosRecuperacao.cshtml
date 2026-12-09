@@ -2,6 +2,9 @@
 
 @{
     Layout = null;
+
+    var codigosRenovados =
+        ViewData["CodigosRenovados"] is true;
 }
 
 <!DOCTYPE html>
@@ -91,9 +94,21 @@
 
         <h1>Códigos de recuperação</h1>
 
-        <p class="success">
+        <p class="success" role="status">
 
-            Autenticação em dois fatores ativada com sucesso.
+            @if (codigosRenovados)
+            {
+                <span>
+                    Códigos de recuperação renovados com sucesso.
+                    Os códigos anteriores foram invalidados.
+                </span>
+            }
+            else
+            {
+                <span>
+                    Autenticação em dois fatores ativada com sucesso.
+                </span>
+            }
 
         </p>
 
