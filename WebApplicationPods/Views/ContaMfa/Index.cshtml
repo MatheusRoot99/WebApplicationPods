@@ -1,0 +1,143 @@
+﻿@model WebApplicationPods.ViewModels.MfaViewModel
+
+@{
+    Layout = "~/Views/Shared/_Layout.cshtml";
+
+    ViewData["Title"] = "Autenticação em dois fatores";
+    ViewData["HideChrome"] = true;
+    ViewData["BodyClass"] = "auth-page";
+}
+
+<div class="container py-5" style="max-width: 650px;">
+
+    <div class="card border-0 shadow rounded-4">
+
+        <div class="card-body p-4">
+
+            <h1 class="h4 mb-2">
+
+                <i class="fa-solid fa-shield-halved me-2"></i>
+                Autenticação em dois fatores
+
+            </h1>
+
+            <p class="text-muted">
+                Adicione uma camada extra de proteção à sua conta.
+            </p>
+
+            @if (TempData["MfaErro"] is string erro)
+            {
+                <div class="alert alert-danger">
+                    @erro
+                </div>
+            }
+
+            <div class="border rounded p-3 mb-4">
+
+                <div class="fw-semibold">
+                    Status da autenticação
+                </div>
+
+                @if (Model.Ativado)
+                {
+                    <span class="badge bg-success mt-2">
+                        Ativada
+                    </span>
+                }
+                else
+                {
+                    <span class="badge bg-warning text-dark mt-2">
+                        Desativada
+                    </span>
+                }
+
+            </div>
+
+            @if (Model.Ativado)
+            {
+                <div class="alert alert-success">
+
+                    Sua conta está protegida pela autenticação
+                    em dois fatores.
+
+                </div>
+
+                <p>
+                    Códigos de recuperação disponíveis:
+
+                    <strong>
+                        @Model.CodigosRestantes
+                    </strong>
+                </p>
+
+                @if (Model.CodigosRestantes == 0)
+                {
+                    <div class="alert alert-warning">
+
+                        Você não possui mais códigos de recuperação.
+                        Preserve o acesso ao seu autenticador.
+
+                    </div>
+                }
+            }
+            else
+            {
+                <p>
+
+                    Para ativar essa proteção, instale um aplicativo
+                    autenticador no seu celular, como:
+
+                </p>
+
+                <ul>
+                    <li>Google Authenticator</li>
+                    <li>Microsoft Authenticator</li>
+                </ul>
+
+                <form asp-controller="ContaMfa"
+                      asp-action="Configurar"
+                      asp-area=""
+                      asp-antiforgery="true"
+                      method="post">
+
+                    <div class="mb-3">
+
+                        <label for="senha" class="form-label">
+
+                            Confirme sua senha atual
+
+                        </label>
+
+                        <input type="password"
+                               name="senha"
+                               id="senha"
+                               class="form-control"
+                               autocomplete="current-password"
+                               required />
+
+                    </div>
+
+                    <button type="submit"
+                            class="btn btn-primary w-100">
+
+                        Configurar autenticador
+
+                    </button>
+
+                </form>
+            }
+
+            <a asp-controller="ContaEmail"
+               asp-action="Index"
+               asp-area=""
+               class="btn btn-outline-secondary w-100 mt-3">
+
+                Voltar à segurança da conta
+
+            </a>
+
+        </div>
+
+    </div>
+
+</div>

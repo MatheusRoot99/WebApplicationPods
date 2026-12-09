@@ -85,30 +85,83 @@ namespace WebApplicationPods.Controllers
 
             try
             {
-                var user = await EncontrarUsuarioPorCredencialAsync(vm.TelefoneOuCpf);
+                // Remove qualquer tentativa anterior de autenticação.
+                await _signInManager.SignOutAsync();
+
+                HttpContext.Session.Remove("Mfa:UserId");
+                HttpContext.Session.Remove("Mfa:Stamp");
+                HttpContext.Session.Remove("Mfa:ReturnUrl");
+                HttpContext.Session.Remove("Mfa:RememberMe");
+
+                var user =
+                    await EncontrarUsuarioPorCredencialAsync(
+                        vm.TelefoneOuCpf);
+
                 if (user == null)
                     return FalhaLogin(vm);
 
-                var result = await _signInManager.PasswordSignInAsync(
-                    user, vm.Senha, vm.LembrarMe, lockoutOnFailure: true);
+                var roles = await _userManager.GetRolesAsync(user);
 
-                // MFA ainda não tem uma tela própria neste projeto.
-                // Nunca converta RequiresTwoFactor em um login completo.
+                if (!HasPortalRole(roles))
+                    return FalhaLogin(vm);
+
+                var mfaAtivado =
+                    await _userManager.GetTwoFactorEnabledAsync(user);
+
+                if (mfaAtivado)
+                {
+                    // Não permitir login apenas com senha quando
+                    // a configuração do autenticador estiver inconsistente.
+                    if (string.IsNullOrWhiteSpace(
+                            await _userManager.GetAuthenticatorKeyAsync(user)))
+                    {
+                        return FalhaLogin(vm);
+                    }
+
+                    // Nesta versão não permitiremos lembrar dispositivos.
+                    if (await _signInManager
+                            .IsTwoFactorClientRememberedAsync(user))
+                    {
+                        await _signInManager.ForgetTwoFactorClientAsync();
+
+                        return FalhaLogin(vm);
+                    }
+                }
+
+                var result = await _signInManager.PasswordSignInAsync(
+                    user,
+                    vm.Senha,
+                    vm.LembrarMe,
+                    lockoutOnFailure: true);
+
                 if (result.RequiresTwoFactor)
                 {
-                    await _signInManager.SignOutAsync();
-                    ModelState.AddModelError(string.Empty,
-                        "Esta conta exige verificação adicional. Entre em contato com o administrador.");
-                    return View(vm);
+                    // O Identity mantém a autenticação temporária.
+                    // Ainda não existe uma sessão administrativa completa.
+                    HttpContext.Session.SetInt32(
+                        "Mfa:UserId", user.Id);
+
+                    HttpContext.Session.SetString(
+                        "Mfa:Stamp",
+                        await _userManager.GetSecurityStampAsync(user));
+
+                    HttpContext.Session.SetString(
+                        "Mfa:ReturnUrl", returnUrl ?? string.Empty);
+
+                    HttpContext.Session.SetInt32(
+                        "Mfa:RememberMe", vm.LembrarMe ? 1 : 0);
+
+                    return RedirectToAction(nameof(VerificarMfa));
                 }
 
                 if (!result.Succeeded)
                     return FalhaLogin(vm);
 
-                var roles = await _userManager.GetRolesAsync(user);
-                if (!HasPortalRole(roles))
+                // Proteção adicional contra login sem segundo fator.
+                if (mfaAtivado)
                 {
                     await EncerrarSessaoAsync();
+
                     return FalhaLogin(vm);
                 }
 
@@ -121,6 +174,190 @@ namespace WebApplicationPods.Controllers
                 await EncerrarSessaoAsync();
                 return FalhaLogin(vm);
             }
+        }
+
+        // ==========================================
+        // SEGUNDA ETAPA DO LOGIN
+        // ==========================================
+
+        [HttpGet, AllowAnonymous, RequireHttps]
+        public async Task<IActionResult> VerificarMfa()
+        {
+            var user = await ObterUsuarioMfaPendenteAsync();
+
+            if (user == null)
+            {
+                await EncerrarSessaoAsync();
+
+                return RedirectToAction(nameof(Login));
+            }
+
+            return View();
+        }
+
+        [HttpPost, AllowAnonymous, RequireHttps]
+        [ValidateAntiForgeryToken]
+        [EnableRateLimiting("ContaLogin")]
+        public async Task<IActionResult> VerificarMfa(
+            string? codigo,
+            bool recuperacao = false)
+        {
+            var user = await ObterUsuarioMfaPendenteAsync();
+
+            if (user == null)
+            {
+                await EncerrarSessaoAsync();
+
+                return RedirectToAction(nameof(Login));
+            }
+
+            if (string.IsNullOrWhiteSpace(codigo) ||
+                codigo.Length > 64)
+            {
+                ModelState.AddModelError(
+                    string.Empty,
+                    "Informe um código válido.");
+
+                return View();
+            }
+
+            var returnUrl =
+                HttpContext.Session.GetString("Mfa:ReturnUrl");
+
+            var lembrarMe =
+                HttpContext.Session.GetInt32("Mfa:RememberMe") == 1;
+
+            codigo = codigo.Trim().Replace(" ", "");
+
+            Microsoft.AspNetCore.Identity.SignInResult resultado;
+
+            if (recuperacao)
+            {
+                // Cada código de recuperação pode ser usado uma vez.
+                resultado = await _signInManager
+                    .TwoFactorRecoveryCodeSignInAsync(codigo);
+
+                // No fluxo de recuperação, controlar também
+                // as tentativas com códigos incorretos.
+                if (!resultado.Succeeded &&
+                    !resultado.IsLockedOut &&
+                    !resultado.IsNotAllowed)
+                {
+                    var falha = await _userManager.AccessFailedAsync(user);
+
+                    if (!falha.Succeeded)
+                    {
+                        await EncerrarSessaoAsync();
+
+                        return RedirectToAction(nameof(Login));
+                    }
+                }
+            }
+            else
+            {
+                codigo = codigo.Replace("-", "");
+
+                if (codigo.Length != 6 ||
+                    !codigo.All(c => c >= '0' && c <= '9'))
+                {
+                    ModelState.AddModelError(
+                        string.Empty,
+                        "Informe o código de seis dígitos.");
+
+                    return View();
+                }
+
+                resultado = await _signInManager
+                    .TwoFactorAuthenticatorSignInAsync(
+                        codigo,
+                        lembrarMe,
+                        rememberClient: false);
+            }
+
+            if (!resultado.Succeeded)
+            {
+                if (resultado.IsLockedOut ||
+                    resultado.IsNotAllowed ||
+                    await _userManager.IsLockedOutAsync(user))
+                {
+                    await EncerrarSessaoAsync();
+
+                    TempData["Erro"] =
+                        "Não foi possível entrar. " +
+                        "Tente novamente mais tarde.";
+
+                    return RedirectToAction(nameof(Login));
+                }
+
+                ModelState.AddModelError(
+                    string.Empty,
+                    "Código inválido ou expirado.");
+
+                return View();
+            }
+
+            HttpContext.Session.Remove("Mfa:UserId");
+            HttpContext.Session.Remove("Mfa:Stamp");
+            HttpContext.Session.Remove("Mfa:ReturnUrl");
+            HttpContext.Session.Remove("Mfa:RememberMe");
+
+            var roles = await _userManager.GetRolesAsync(user);
+
+            if (!HasPortalRole(roles))
+            {
+                await EncerrarSessaoAsync();
+
+                return RedirectToAction(nameof(Login));
+            }
+
+            return RedirectToPortal(roles, returnUrl);
+        }
+
+        // ==========================================
+        // VALIDAR AUTENTICAÇÃO TEMPORÁRIA
+        // ==========================================
+
+        private async Task<ApplicationUser?>
+            ObterUsuarioMfaPendenteAsync()
+        {
+            var user = await _signInManager
+                .GetTwoFactorAuthenticationUserAsync();
+
+            if (user == null)
+                return null;
+
+            var pendingUserId =
+                HttpContext.Session.GetInt32("Mfa:UserId");
+
+            var pendingStamp =
+                HttpContext.Session.GetString("Mfa:Stamp");
+
+            if (pendingUserId != user.Id ||
+                string.IsNullOrWhiteSpace(pendingStamp))
+            {
+                return null;
+            }
+
+            var currentStamp =
+                await _userManager.GetSecurityStampAsync(user);
+
+            if (!string.Equals(
+                    pendingStamp,
+                    currentStamp,
+                    StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            if (!await _userManager.GetTwoFactorEnabledAsync(user))
+                return null;
+
+            if (await _userManager.IsLockedOutAsync(user))
+                return null;
+
+            var roles = await _userManager.GetRolesAsync(user);
+
+            return HasPortalRole(roles) ? user : null;
         }
 
         private IActionResult FalhaLogin(LoginViewModel vm)

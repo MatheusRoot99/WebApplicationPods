@@ -1,0 +1,101 @@
+﻿@{
+    Layout = "~/Views/Shared/_Layout.cshtml";
+
+    ViewData["Title"] = "Verificação de segurança";
+    ViewData["HideChrome"] = true;
+    ViewData["BodyClass"] = "auth-page";
+}
+
+@section Styles {
+    <link rel="stylesheet"
+          href="~/css/auth.css"
+          asp-append-version="true" />
+}
+
+<div class="container py-5" style="max-width: 460px;">
+
+    <div class="card border-0 shadow rounded-4">
+
+        <div class="card-body p-4">
+
+            <div class="text-center mb-4">
+
+                <i class="fa-solid fa-shield-halved fa-3x mb-3 text-primary">
+                </i>
+
+                <h1 class="h4">
+                    Verificação de segurança
+                </h1>
+
+                <p class="text-muted">
+                    Informe o código gerado pelo seu
+                    aplicativo autenticador.
+                </p>
+
+            </div>
+
+            <form asp-controller="Conta"
+                  asp-action="VerificarMfa"
+                  asp-area=""
+                  asp-antiforgery="true"
+                  method="post"
+                  autocomplete="off">
+
+                <div asp-validation-summary="All"
+                     class="text-danger mb-3">
+                </div>
+
+                <div class="mb-3">
+
+                    <label for="codigo" class="form-label">
+                        Código de segurança
+                    </label>
+
+                    <input id="codigo"
+                           name="codigo"
+                           type="text"
+                           class="form-control form-control-lg text-center"
+                           autocomplete="one-time-code"
+                           maxlength="64"
+                           required />
+
+                </div>
+
+                <div class="form-check mb-4">
+
+                    <input class="form-check-input"
+                           type="checkbox"
+                           name="recuperacao"
+                           value="true"
+                           id="recuperacao" />
+
+                    <label class="form-check-label"
+                           for="recuperacao">
+                        Utilizar código de recuperação
+                    </label>
+
+                </div>
+
+                <button type="submit"
+                        class="btn btn-primary w-100 py-2">
+
+                    Verificar e entrar
+
+                </button>
+
+            </form>
+
+            <a asp-controller="Conta"
+               asp-action="Login"
+               asp-area=""
+               class="btn btn-outline-secondary w-100 mt-3">
+
+                Voltar ao login
+
+            </a>
+
+        </div>
+
+    </div>
+
+</div>

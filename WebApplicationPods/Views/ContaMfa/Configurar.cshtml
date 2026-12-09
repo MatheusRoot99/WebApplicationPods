@@ -1,0 +1,197 @@
+﻿@model WebApplicationPods.ViewModels.ConfigurarMfaViewModel
+
+@{
+    Layout = null;
+}
+
+<!DOCTYPE html>
+
+<html lang="pt-BR">
+
+<head>
+
+    <meta charset="utf-8" />
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1" />
+
+    <meta name="referrer" content="no-referrer" />
+
+    <title>Configurar autenticador</title>
+
+    <style>
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            padding: 24px;
+            background: #f4f5f9;
+            color: #202332;
+            font-family: system-ui, sans-serif;
+        }
+
+        main {
+            max-width: 540px;
+            margin: 30px auto;
+            background: white;
+            padding: 30px;
+            border-radius: 16px;
+            box-shadow: 0 10px 32px #20233212;
+        }
+
+        h1 {
+            font-size: 25px;
+            margin-top: 0;
+        }
+
+        .qr {
+            text-align: center;
+            margin: 25px 0;
+        }
+
+            .qr img {
+                width: 220px;
+                max-width: 100%;
+            }
+
+        .key {
+            background: #f4f5f9;
+            padding: 15px;
+            border-radius: 8px;
+            overflow-wrap: anywhere;
+            text-align: center;
+            font-family: monospace;
+        }
+
+        label {
+            display: block;
+            margin-top: 16px;
+            margin-bottom: 6px;
+        }
+
+        input {
+            width: 100%;
+            padding: 12px;
+            border: 1px solid #c6c8d2;
+            border-radius: 8px;
+            font: inherit;
+        }
+
+        button, a {
+            display: block;
+            width: 100%;
+            padding: 13px;
+            border-radius: 8px;
+            margin-top: 16px;
+            text-align: center;
+            font: inherit;
+            text-decoration: none;
+        }
+
+        button {
+            background: #5b36cc;
+            border: none;
+            color: white;
+            cursor: pointer;
+        }
+
+        a {
+            color: #39258c;
+            border: 1px solid #c6c8d2;
+        }
+
+        .warning {
+            background: #fff5d9;
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 14px;
+        }
+
+    </style>
+
+</head>
+
+<body>
+
+    <main>
+
+        <h1>Configurar autenticador</h1>
+
+        <p>
+            Abra seu aplicativo autenticador e escaneie
+            o QR Code abaixo.
+        </p>
+
+        <div class="qr">
+
+            <img src="data:image/png;base64,@Model.QrCodeBase64"
+                 alt="QR Code para configuração do autenticador" />
+
+        </div>
+
+        <p>
+            Caso não consiga escanear, utilize a chave manual:
+        </p>
+
+        <div class="key">
+            @Model.Chave
+        </div>
+
+        <p class="warning">
+            Não compartilhe este QR Code ou esta chave.
+            Eles permitem gerar os códigos de acesso da sua conta.
+        </p>
+
+        <form asp-controller="ContaMfa"
+              asp-action="Ativar"
+              asp-area=""
+              asp-antiforgery="true"
+              method="post"
+              autocomplete="off">
+
+            <label for="senha">
+                Confirme sua senha
+            </label>
+
+            <input type="password"
+                   name="senha"
+                   id="senha"
+                   autocomplete="current-password"
+                   required />
+
+            <label for="codigo">
+                Código de seis dígitos
+            </label>
+
+            <input type="text"
+                   name="codigo"
+                   id="codigo"
+                   inputmode="numeric"
+                   autocomplete="one-time-code"
+                   pattern="[0-9]{6}"
+                   maxlength="6"
+                   required />
+
+            <button type="submit">
+
+                Ativar autenticação em dois fatores
+
+            </button>
+
+        </form>
+
+        <a asp-controller="ContaMfa"
+           asp-action="Index"
+           asp-area="">
+
+            Cancelar
+
+        </a>
+
+    </main>
+
+</body>
+
+</html>
