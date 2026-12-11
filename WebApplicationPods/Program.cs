@@ -371,6 +371,7 @@ builder.Services.AddScoped<IClienteRepository, ClienteRepository>();
 builder.Services.AddScoped<IPedidoRepository, PedidoRepository>();
 builder.Services.AddScoped<IPedidoAppService, PedidoAppService>();
 builder.Services.AddScoped<IEmailSenderService, GmailEmailSenderService>();
+builder.Services.AddScoped<IUsuarioAppService, UsuarioAppService>();
 builder.Services.AddScoped<ILojaConfigService, LojaConfigService>();
 builder.Services.AddScoped<IEstoqueService, EstoqueService>();
 builder.Services.AddScoped<IEntregaAppService, EntregaAppService>();
