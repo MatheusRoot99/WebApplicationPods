@@ -141,20 +141,38 @@ namespace WebApplicationPods.Payments.Gateways
 
 
         // =================== CARTÃO (stub, se usar Stripe p/ cartão) ===================
-        public Task<CardInitResult> CreateCardPaymentAsync(PedidoModel pedido, PaymentMethod method, decimal amount)
-            => Task.FromResult(new CardInitResult
-            {
-                ProviderPaymentId = "mp_card_id_demo",
-                ClientSecretOrToken = "client_secret_demo"
-            });
+        // =================== CARTÃO ===================
+        // Pagamentos online por cartão permanecem
+        // desabilitados até a integração definitiva.
 
-        public Task<ConfirmCardResult> ConfirmCardPaymentAsync(string providerPaymentId, string clientPayloadJson)
-            => Task.FromResult(new ConfirmCardResult
-            {
-                Success = true,
-                Brand = "Visa",
-                Last4 = "4242"
-            });
+        public Task<CardInitResult> CreateCardPaymentAsync(
+            PedidoModel pedido,
+            PaymentMethod method,
+            decimal amount)
+        {
+            return Task.FromException<CardInitResult>(
+                new NotSupportedException(
+                    "O pagamento online por cartão " +
+                    "está temporariamente indisponível."));
+        }
+
+        public Task<ConfirmCardResult> ConfirmCardPaymentAsync(
+            string providerPaymentId,
+            string clientPayloadJson)
+        {
+            return Task.FromResult(
+                new ConfirmCardResult
+                {
+                    Success = false,
+
+                    Brand = null,
+
+                    Last4 = null,
+
+                    FailureReason =
+                        "Pagamento online por cartão indisponível."
+                });
+        }
 
         // =================== STATUS ===================
         public async Task<PaymentStatus> GetStatusAsync(string providerPaymentId)

@@ -379,10 +379,35 @@
                                 </div>
 
                                 <div>
-                                    <input type="radio" class="btn-check" id="pay-card-credit" asp-for="MetodoPagamento" value="Cartão de Crédito" />
-                                    <label class="btn btn-payment w-100" for="pay-card-credit">
+                                    <button type="button"
+                                            class="btn btn-payment w-100 opacity-50"
+                                            disabled>
+
                                         <i class="bi bi-credit-card payment-icon"></i>
-                                        <span>Cartão</span>
+
+                                        <span>Cartão online</span>
+
+                                        <small class="d-block text-muted">
+                                            Em breve
+                                        </small>
+
+                                    </button>
+                                </div>
+
+                                <div>
+                                    <input type="radio"
+                                           class="btn-check"
+                                           id="pay-card-debit"
+                                           asp-for="MetodoPagamento"
+                                           value="Cartão de Débito" />
+
+                                    <label class="btn btn-payment w-100"
+                                           for="pay-card-debit">
+
+                                        <i class="bi bi-credit-card payment-icon"></i>
+
+                                        <span>Débito na entrega</span>
+
                                     </label>
                                 </div>
                             </div>

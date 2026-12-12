@@ -607,10 +607,26 @@ namespace WebApplicationPods.Controllers
             }
 
             var metodo = MapearMetodoPagamento(model.MetodoPagamento);
+
             if (metodo == null)
             {
-                TempData["Erro"] = "Selecione um método de pagamento válido.";
-                return RedirectToAction("Resumo");
+                TempData["Erro"] =
+                    "Selecione um método de pagamento válido.";
+
+                return RedirectToAction(nameof(Resumo));
+            }
+
+            // Impedir a criação de novos pedidos com
+            // pagamento online por cartão de crédito.
+
+            if (metodo == PaymentMethod.CardCredit)
+            {
+                TempData["Erro"] =
+                    "O pagamento online por cartão está " +
+                    "temporariamente indisponível. " +
+                    "Selecione outra forma de pagamento.";
+
+                return RedirectToAction(nameof(Resumo));
             }
 
             EnderecoModel? enderecoSelecionado = null;

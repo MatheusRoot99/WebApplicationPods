@@ -53,20 +53,6 @@ namespace WebApplicationPods.Payments
             return "MercadoPago";
         }
 
-        private async Task<string> ResolveCardProviderAsync()
-        {
-            var user = _httpContextAccessor.HttpContext?.User;
-
-            var mp = await _creds.GetAsync<WebApplicationPods.Payments.Options.MercadoPagoOptions>(user!, "MercadoPago");
-            var mpOk = mp != null && !string.IsNullOrWhiteSpace(mp.PublicKey) && !string.IsNullOrWhiteSpace(mp.AccessToken);
-
-            var st = await _creds.GetAsync<WebApplicationPods.Payments.Options.StripeOptions>(user!, "Stripe");
-            var stOk = st != null && !string.IsNullOrWhiteSpace(st.PublishableKey) && !string.IsNullOrWhiteSpace(st.SecretKey);
-
-            if (stOk) return "Stripe";
-            if (mpOk) return "MercadoPago";
-            return "Stripe";
-        }
 
         // ===== Cálculo do total (itens + frete − descontos) =====
         private static decimal TotalParaCobranca(PedidoModel p)
@@ -96,92 +82,163 @@ namespace WebApplicationPods.Payments
         }
 
         // ===== Fluxo principal =====
-        public async Task<PaymentModel> StartPaymentAsync(PedidoModel pedido, PaymentMethod metodo)
+        public async Task<PaymentModel> StartPaymentAsync(
+    PedidoModel pedido,
+    PaymentMethod metodo)
         {
-            var provider =
-                 metodo == PaymentMethod.Cash ? "None" :
-                 metodo == PaymentMethod.Pix ? await ResolvePixProviderAsync() :
-                 (metodo == PaymentMethod.CardCredit || metodo == PaymentMethod.CardDebit) ? await ResolveCardProviderAsync() :
-                 "None";
+            ArgumentNullException.ThrowIfNull(pedido);
 
-            var gateway = provider == "None" ? null : _gatewayFactory(provider);
+            // ==========================================
+            // VALIDAR PEDIDO
+            // ==========================================
 
-            // valor final que será cobrado (inclui frete/descontos)
-            var amount = TotalParaCobranca(pedido);
+            if (pedido.Id <= 0 ||
+                pedido.LojaId <= 0 ||
+                pedido.IsDeleted)
+            {
+                throw new InvalidOperationException(
+                    "Pedido inválido para pagamento.");
+            }
+
+            // ==========================================
+            // BLOQUEAR CARTÕES ONLINE
+            // ==========================================
+
+            if (metodo is PaymentMethod.CardCredit
+                or PaymentMethod.CardDebit)
+            {
+                throw new NotSupportedException(
+                    "O pagamento online por cartão " +
+                    "está temporariamente indisponível.");
+            }
+
+            if (metodo is not
+                (PaymentMethod.Cash or PaymentMethod.Pix))
+            {
+                throw new InvalidOperationException(
+                    "Método de pagamento inválido.");
+            }
+
+            // ==========================================
+            // CALCULAR VALOR
+            // ==========================================
+
+            var amount = Math.Round(
+                TotalParaCobranca(pedido),
+                2,
+                MidpointRounding.AwayFromZero);
+
+            if (amount <= 0)
+            {
+                throw new InvalidOperationException(
+                    "O valor do pagamento deve ser maior que zero.");
+            }
+
+            // ==========================================
+            // DEFINIR PROVEDOR
+            // ==========================================
+
+            var provider = metodo == PaymentMethod.Cash
+                ? "None"
+                : await ResolvePixProviderAsync();
+
+            var gateway = provider == "None"
+                ? null
+                : _gatewayFactory(provider);
+
+            // ==========================================
+            // REGISTRAR PAGAMENTO
+            // ==========================================
 
             var payment = new PaymentModel
             {
                 PedidoId = pedido.Id,
+
                 Metodo = metodo,
+
                 Amount = amount,
-                Provider = provider ?? string.Empty,
-                Status = metodo == PaymentMethod.Cash ? PaymentStatus.Pending : PaymentStatus.Created,
-                CardBrand = string.Empty,
-                CardLast4 = string.Empty,
+
+                Provider = provider,
+
+                Status = metodo == PaymentMethod.Cash
+                    ? PaymentStatus.Pending
+                    : PaymentStatus.Created,
+
+                CardBrand = null,
+
+                CardLast4 = null,
+
                 ProviderPaymentId = string.Empty,
+
                 ProviderOrderId = string.Empty
             };
 
-            _db.Add(payment);
+            _db.Pagamentos.Add(payment);
+
             await _db.SaveChangesAsync();
 
-            if (metodo == PaymentMethod.Pix && gateway is not null)
+            // ==========================================
+            // INICIAR PIX
+            // ==========================================
+
+            if (metodo == PaymentMethod.Pix &&
+                gateway != null)
             {
-                var r = await gateway.CreatePixAsync(pedido, amount);
-                payment.ProviderPaymentId = r.ProviderPaymentId ?? string.Empty;
-                payment.PixQrData = r.QrData ?? string.Empty;
-                payment.PixQrBase64Png = r.QrBase64Png;
-                payment.Status = PaymentStatus.Pending;
-            }
-            else if ((metodo == PaymentMethod.CardCredit || metodo == PaymentMethod.CardDebit) && gateway is not null)
-            {
-                var r = await gateway.CreateCardPaymentAsync(pedido, metodo, amount);
-                payment.ProviderPaymentId = r.ProviderPaymentId ?? string.Empty;
-                payment.ClientSecretOrToken = r.ClientSecretOrToken ?? string.Empty;
-                payment.Status = PaymentStatus.RequiresAction;
+                var resultado =
+                    await gateway.CreatePixAsync(
+                        pedido,
+                        amount);
+
+                if (string.IsNullOrWhiteSpace(
+                        resultado.ProviderPaymentId) ||
+                    string.IsNullOrWhiteSpace(
+                        resultado.QrData))
+                {
+                    throw new InvalidOperationException(
+                        "O provedor não retornou um PIX válido.");
+                }
+
+                payment.ProviderPaymentId =
+                    resultado.ProviderPaymentId;
+
+                payment.PixQrData =
+                    resultado.QrData;
+
+                payment.PixQrBase64Png =
+                    resultado.QrBase64Png;
+
+                payment.Status =
+                    PaymentStatus.Pending;
             }
             else if (metodo == PaymentMethod.Cash)
             {
-                await _pedidoAppService.AtualizarStatusAsync(
-                     pedido.Id,
-                     "Aguardando Confirmação (Dinheiro)",
-                     origem: "PaymentService.StartPayment");
+                // ======================================
+                // PAGAMENTO EM DINHEIRO
+                // ======================================
 
-                payment.Status = PaymentStatus.Pending;
+                await _pedidoAppService.AtualizarStatusAsync(
+                    pedido.Id,
+                    "Aguardando Confirmação (Dinheiro)",
+                    origem: "PaymentService.StartPayment");
+
+                payment.Status =
+                    PaymentStatus.Pending;
             }
 
             await _db.SaveChangesAsync();
+
             return payment;
         }
 
-        public async Task<bool> ConfirmCardAsync(int paymentId, string clientPayloadJson)
+
+        public Task<bool> ConfirmCardAsync(int paymentId, string clientPayloadJson)
         {
-            var payment = await _db.Set<PaymentModel>().FindAsync(paymentId);
-            if (payment == null) return false;
+            // Confirmação de cartão online desabilitada.
+            //
+            // Nenhum pagamento ou pedido deve ser alterado
+            // enquanto a integração real estiver indisponível.
 
-            var gateway = _gatewayFactory(payment.Provider);
-            var result = await gateway.ConfirmCardPaymentAsync(payment.ProviderPaymentId, clientPayloadJson);
-
-            payment.Status = result.Success ? PaymentStatus.Paid : PaymentStatus.Failed;
-            if (result.Success)
-            {
-                payment.PaidAt = DateTime.UtcNow;
-                payment.CardBrand = string.IsNullOrWhiteSpace(result.Brand) ? null : result.Brand;
-                payment.CardLast4 = string.IsNullOrWhiteSpace(result.Last4) ? null : result.Last4;
-            }
-
-            await _db.SaveChangesAsync();
-
-            var pedido = _pedidos.ObterPorId(payment.PedidoId);
-            if (pedido != null)
-            {
-                await _pedidoAppService.AtualizarStatusAsync(
-                    pedido.Id,
-                    result.Success ? "Pago" : "Pagamento Falhou",
-                    origem: "PaymentService.ConfirmCard");
-            }
-
-            return result.Success;
+            return Task.FromResult(false);
         }
 
         public async Task ApplyWebhookAsync(HttpRequest request)

@@ -108,6 +108,18 @@ namespace WebApplicationPods.Controllers
 
             var metodo = MapMetodo(pedido.MetodoPagamento);
 
+            // Pagamentos online por cartão temporariamente
+            // indisponíveis durante a revisão de segurança.
+
+            if (metodo is PaymentMethod.CardCredit
+                or PaymentMethod.CardDebit)
+            {
+                return StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    "O pagamento online por cartão " +
+                    "está temporariamente indisponível.");
+            }
+
             var existing = await _db.Pagamentos
                 .Where(p => p.PedidoId == pedido.Id && p.Metodo == metodo)
                 .Where(p => p.Status != PaymentStatus.Paid &&
@@ -175,6 +187,25 @@ namespace WebApplicationPods.Controllers
                 .Include(x => x.Pedido)
                 .FirstOrDefaultAsync(x => x.Id == id);
             if (p == null) return NotFound();
+
+            // Impedir que pagamentos simulados antigos
+            // disparem novas baixas de estoque ou confirmações.
+
+            if (string.Equals(
+                    p.ProviderPaymentId,
+                    "mp_card_id_demo",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return Conflict(new
+                {
+                    paid = false,
+
+                    status = "RequiresReview",
+
+                    message =
+                        "Pagamento antigo necessita de revisão."
+                });
+            }
 
             bool IsTerminal(PaymentStatus s) =>
                 s == PaymentStatus.Paid || s == PaymentStatus.Failed || s == PaymentStatus.Canceled;
@@ -260,31 +291,18 @@ namespace WebApplicationPods.Controllers
         [HttpPost]
         [AllowAnonymous]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> ConfirmCard(int id, [FromBody] object clientPayload)
+        public IActionResult ConfirmCard(int id)
         {
-            var ok = await _payments.ConfirmCardAsync(id, clientPayload?.ToString());
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                new
+                {
+                    success = false,
 
-            // pegar pagamento atualizado + pedido
-            var p = await _db.Pagamentos
-                .Include(x => x.Pedido).ThenInclude(pd => pd.Cliente)
-                .FirstOrDefaultAsync(x => x.Id == id);
-
-            string? redirect = null;
-
-            if (ok && p != null)
-            {
-                // marca pedido como pago (idempotente)
-                await MarcarPedidoComoPago(p.PedidoId);
-                await EnsureBaixaEstoqueAsync(p.PedidoId);
-                ClearCartOnceForThisSession(p.PedidoId);
-
-                // 🔔 notifica lojistas agora
-                if (p.Pedido != null) await NotifyPaidAsync(p.Pedido);
-
-                redirect = Url.Action("Confirmacao", "Carrinho", new { id = p.PedidoId });
-            }
-
-            return Ok(new { success = ok, redirect });
+                    message =
+                        "O pagamento online por cartão " +
+                        "está temporariamente indisponível."
+                });
         }
 
 
