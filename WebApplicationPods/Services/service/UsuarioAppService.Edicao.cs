@@ -6,6 +6,7 @@ using System.Security.Claims;
 using WebApplicationPods.Models;
 using WebApplicationPods.Utils;
 using WebApplicationPods.ViewModels;
+using Microsoft.Data.SqlClient;
 
 namespace WebApplicationPods.Services
 {
@@ -689,28 +690,25 @@ namespace WebApplicationPods.Services
         // EXECUTAR EDIÇÃO TRANSACIONAL
         // ==========================================
 
-        private async Task<IdentityResult>
-            ExecutarEdicaoAsync(
-                Func<Task<IdentityResult>> operacao,
-                CancellationToken cancellationToken)
+        private async Task<IdentityResult> ExecutarEdicaoAsync(
+    Func<Task<IdentityResult>> operacao,
+    CancellationToken cancellationToken)
         {
-            await using var transaction =
-                await _db.Database.BeginTransactionAsync(
-                    IsolationLevel.Serializable,
-                    cancellationToken);
-
             var confirmado = false;
 
             try
             {
+                await using var transaction =
+                    await _db.Database.BeginTransactionAsync(
+                        IsolationLevel.Serializable,
+                        cancellationToken);
+
                 var resultado =
                     await operacao();
 
                 if (!resultado.Succeeded)
                 {
-                    await transaction.RollbackAsync(
-                        CancellationToken.None);
-
+                    // A transação será revertida ao ser descartada.
                     return resultado;
                 }
 
@@ -719,33 +717,60 @@ namespace WebApplicationPods.Services
 
                 confirmado = true;
 
-                return IdentityResult.Success;
+                return resultado;
             }
-            catch (DbUpdateException ex)
+            catch (Exception ex) when (
+                ex is DbUpdateException ||
+                ex is SqlException
+                {
+                    Number: 1205 or 1222
+                })
             {
-                await transaction.RollbackAsync(
-                    CancellationToken.None);
+                var sqlException =
+                    ex as SqlException ??
+                    ex.InnerException as SqlException;
+
+                var numeroErro =
+                    sqlException?.Number;
 
                 _logger.LogWarning(
-                    "Falha durante a edição de usuário. " +
-                    "Tipo: {ExceptionType}",
-                    ex.GetType().Name);
+                    "Falha em operação transacional de usuário. " +
+                    "Tipo: {ExceptionType}, SqlError: {SqlError}",
+                    ex.GetType().Name,
+                    numeroErro);
+
+                // Violação de índice único.
+                if (numeroErro is 2601 or 2627)
+                {
+                    return ResultadoEdicaoFalha(
+                        "Cadastro",
+                        "Uma das credenciais já está cadastrada " +
+                        "ou foi utilizada em outra operação.");
+                }
+
+                // Deadlock ou tempo de espera por bloqueio.
+                if (numeroErro is 1205 or 1222)
+                {
+                    return ResultadoEdicaoFalha(
+                        "Cadastro",
+                        "Outra operação está sendo realizada. " +
+                        "Tente novamente.");
+                }
 
                 return ResultadoEdicaoFalha(
                     "Cadastro",
-                    "Não foi possível atualizar os dados. " +
-                    "Tente novamente.");
+                    "Não foi possível concluir a operação. " +
+                    "Verifique os dados e tente novamente.");
             }
             finally
             {
-                // Evita manter alterações pendentes
-                // no contexto após uma operação revertida.
                 if (!confirmado)
                 {
                     _db.ChangeTracker.Clear();
                 }
             }
         }
+
 
         // ==========================================
         // NORMALIZAR E-MAIL

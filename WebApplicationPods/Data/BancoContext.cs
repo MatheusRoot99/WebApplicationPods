@@ -54,14 +54,24 @@ namespace WebApplicationPods.Data
 
             modelBuilder.Entity<ApplicationUser>(b =>
             {
+                // CPF único.
                 b.HasIndex(u => u.CPF)
                     .IsUnique()
                     .HasFilter("[CPF] IS NOT NULL");
 
+                // Telefone único.
                 b.HasIndex(u => u.PhoneNumber)
                     .IsUnique()
                     .HasFilter("[PhoneNumber] IS NOT NULL");
 
+                // E-mail normalizado único.
+                // Permite múltiplos usuários sem e-mail.
+                b.HasIndex(u => u.NormalizedEmail)
+                    .HasDatabaseName("EmailIndex")
+                    .IsUnique()
+                    .HasFilter("[NormalizedEmail] IS NOT NULL");
+
+                // Vínculo do usuário com a loja.
                 b.HasOne(u => u.Loja)
                     .WithMany()
                     .HasForeignKey(u => u.LojaId)

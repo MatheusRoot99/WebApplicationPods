@@ -1,18 +1,20 @@
 ﻿using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
-using System.ComponentModel.DataAnnotations;
 using WebApplicationPods.Data;
 using WebApplicationPods.Models;
 using WebApplicationPods.Services.Interface;
-using WebApplicationPods.Utils;
 
 namespace WebApplicationPods.Services
 {
-    public sealed partial class UsuarioAppService : IUsuarioAppService
+    public sealed partial class UsuarioAppService
+        : IUsuarioAppService
     {
         private readonly UserManager<ApplicationUser> _userManager;
+
         private readonly RoleManager<IdentityRole<int>> _roleManager;
+
         private readonly BancoContext _db;
+
         private readonly ILogger<UsuarioAppService> _logger;
 
         public UsuarioAppService(
@@ -97,21 +99,13 @@ namespace WebApplicationPods.Services
             EntregadorCreateViewModel? dadosEntregador,
             CancellationToken cancellationToken)
         {
-            // ==========================================
-            // NORMALIZAR OS DADOS
-            // ==========================================
-
             nome = (nome ?? string.Empty).Trim();
 
             cpf = ApenasDigitos(cpf);
 
             telefone = NormalizarTelefone(telefone);
 
-            email = string.IsNullOrWhiteSpace(email)
-                ? null
-                : email.Trim();
-
-            var erros = new List<IdentityError>();
+            email = NormalizarEmailEdicao(email);
 
             var cadastroEntregador =
                 dadosEntregador != null;
@@ -130,9 +124,6 @@ namespace WebApplicationPods.Services
 
             if (cadastroEntregador)
             {
-                // Entregadores precisam possuir
-                // um vínculo obrigatório com uma loja.
-
                 if (perfil != "Entregador" ||
                     !lojaId.HasValue ||
                     lojaId.Value <= 0)
@@ -142,9 +133,6 @@ namespace WebApplicationPods.Services
                             "Role",
                             "Cadastro de entregador inválido."));
                 }
-
-                // Validar informações específicas
-                // do cadastro de entregadores.
 
                 if (dadosEntregador!.Veiculo?.Length > 80 ||
                     dadosEntregador.PlacaVeiculo?.Length > 20 ||
@@ -159,9 +147,6 @@ namespace WebApplicationPods.Services
             }
             else
             {
-                // Perfis permitidos no cadastro
-                // administrativo convencional.
-
                 if (perfil is not
                     ("Admin" or "Lojista" or "Cliente") ||
                     lojaId.HasValue)
@@ -173,342 +158,217 @@ namespace WebApplicationPods.Services
                 }
             }
 
-            if (!await _roleManager.RoleExistsAsync(perfil))
-            {
-                return IdentityResult.Failed(
-                    CriarErro(
-                        "Role",
-                        "O perfil informado não está disponível."));
-            }
-
-            // ==========================================
-            // VALIDAR NOME
-            // ==========================================
-
-            if (string.IsNullOrWhiteSpace(nome) ||
-                nome.Length > 150)
-            {
-                erros.Add(
-                    CriarErro(
-                        "Nome",
-                        "Informe um nome válido."));
-            }
-
-            // ==========================================
-            // VALIDAR CPF
-            // ==========================================
-
-            if (!CpfValidator.EhCpfValido(cpf))
-            {
-                erros.Add(
-                    CriarErro(
-                        "CPF",
-                        "Informe um CPF válido."));
-            }
-
-            // ==========================================
-            // VALIDAR TELEFONE
-            // ==========================================
-
-            if (telefone.Length is not (10 or 11))
-            {
-                erros.Add(
-                    CriarErro(
-                        "PhoneNumber",
-                        "Informe um telefone válido com DDD."));
-            }
-
-            // ==========================================
-            // VALIDAR E-MAIL
-            // ==========================================
-
-            if (email != null &&
-                (email.Length > 254 ||
-                 !new EmailAddressAttribute().IsValid(email)))
-            {
-                erros.Add(
-                    CriarErro(
-                        "Email",
-                        "Informe um e-mail válido."));
-            }
-
             // ==========================================
             // VALIDAR SENHA
             // ==========================================
 
-            var tamanhoMinimoSenha =
+            var tamanhoMinimo =
                 _userManager.Options.Password.RequiredLength;
 
             if (string.IsNullOrWhiteSpace(senha) ||
-                senha.Length < tamanhoMinimoSenha ||
+                senha.Length < tamanhoMinimo ||
                 senha.Length > 1024)
             {
-                erros.Add(
+                return IdentityResult.Failed(
                     CriarErro(
                         "Password",
                         $"A senha deve possuir pelo menos " +
-                        $"{tamanhoMinimoSenha} caracteres " +
+                        $"{tamanhoMinimo} caracteres " +
                         "e no máximo 1024."));
             }
 
-            // Interromper caso existam dados inválidos.
-
-            if (erros.Count > 0)
-            {
-                return IdentityResult.Failed(
-                    erros.ToArray());
-            }
-
-            // ==========================================
-            // VERIFICAR CPF DUPLICADO
-            // ==========================================
-
-            var cpfIndisponivel =
-                await _userManager.Users.AnyAsync(
-                    u => u.CPF == cpf ||
-                         u.PhoneNumber == cpf ||
-                         u.PhoneNumber == "55" + cpf ||
-                         u.PhoneNumber == "+55" + cpf,
-                    cancellationToken);
-
-            if (cpfIndisponivel)
-            {
-                erros.Add(
-                    CriarErro(
-                        "CPF",
-                        "CPF indisponível ou já associado " +
-                        "a outra credencial."));
-            }
-
-            // ==========================================
-            // VERIFICAR TELEFONE DUPLICADO
-            // ==========================================
-
-            var telefoneIndisponivel =
-                await _userManager.Users.AnyAsync(
-                    u => u.PhoneNumber == telefone ||
-                         u.CPF == telefone ||
-                         u.PhoneNumber == "55" + telefone ||
-                         u.PhoneNumber == "+55" + telefone,
-                    cancellationToken);
-
-            if (telefoneIndisponivel)
-            {
-                erros.Add(
-                    CriarErro(
-                        "PhoneNumber",
-                        "Telefone indisponível ou já associado " +
-                        "a outra credencial."));
-            }
-
-            // ==========================================
-            // VERIFICAR E-MAIL DUPLICADO
-            // ==========================================
-
-            if (email != null)
-            {
-                var emailNormalizado =
-                    _userManager.NormalizeEmail(email);
-
-                var emailIndisponivel =
-                    await _userManager.Users.AnyAsync(
-                        u => u.NormalizedEmail ==
-                             emailNormalizado,
-                        cancellationToken);
-
-                if (emailIndisponivel)
-                {
-                    erros.Add(
-                        CriarErro(
-                            "Email",
-                            "E-mail já cadastrado."));
-                }
-            }
-
-            if (erros.Count > 0)
-            {
-                return IdentityResult.Failed(
-                    erros.ToArray());
-            }
-
-            // ==========================================
-            // PREPARAR USUÁRIO
-            // ==========================================
-
-            var usuario = new ApplicationUser
-            {
-                UserName = cpf,
-
-                Nome = nome,
-
-                CPF = cpf,
-
-                PhoneNumber = telefone,
-
-                Email = email,
-
-                EmailConfirmed = false,
-
-                PhoneNumberConfirmed = false,
-
-                LockoutEnabled = true,
-
-                TwoFactorEnabled = false,
-
-                // Entregadores recebem a loja autorizada.
-                // Demais usuários permanecem sem vínculo
-                // neste fluxo de cadastro.
-
-                LojaId = lojaId
-            };
+            int? usuarioCriadoId = null;
 
             // ==========================================
             // CADASTRO TRANSACIONAL
             // ==========================================
 
-            await using var transaction =
-                await _db.Database.BeginTransactionAsync(
-                    cancellationToken);
-
-            try
-            {
-                // ==========================================
-                // VALIDAR LOJA DO ENTREGADOR
-                // ==========================================
-
-                if (cadastroEntregador)
+            var resultado = await ExecutarEdicaoAsync(
+                async () =>
                 {
-                    var lojaValida =
-                        await _db.Lojas.AnyAsync(
-                            x => x.Id == lojaId &&
-                                 x.Ativa,
-                            cancellationToken);
+                    cancellationToken
+                        .ThrowIfCancellationRequested();
 
-                    if (!lojaValida)
+                    // ======================================
+                    // VALIDAR EXISTÊNCIA DO PERFIL
+                    // ======================================
+
+                    if (!await _roleManager
+                            .RoleExistsAsync(perfil))
                     {
                         return IdentityResult.Failed(
                             CriarErro(
-                                "Loja",
-                                "Loja inexistente ou inativa."));
+                                "Role",
+                                "O perfil informado não está disponível."));
                     }
-                }
 
-                // ==========================================
-                // CRIAR CONTA NO IDENTITY
-                // ==========================================
+                    // ======================================
+                    // VALIDAR DADOS E DUPLICIDADES
+                    // ======================================
 
-                var resultadoCadastro =
-                    await _userManager.CreateAsync(
-                        usuario,
-                        senha);
+                    // ID zero indica um novo usuário.
+                    // Nenhum usuário existente será ignorado.
 
-                if (!resultadoCadastro.Succeeded)
-                {
-                    await transaction.RollbackAsync();
+                    var validacao =
+                        await ValidarDadosEdicaoAsync(
+                            usuarioId: 0,
+                            nome: nome,
+                            cpf: cpf,
+                            telefone: telefone,
+                            email: email,
+                            emailObrigatorio:
+                                perfil is "Admin" or "Lojista",
+                            cancellationToken:
+                                cancellationToken);
 
-                    return resultadoCadastro;
-                }
-
-                // ==========================================
-                // ATRIBUIR PERFIL AO USUÁRIO
-                // ==========================================
-
-                var resultadoPerfil =
-                    await _userManager.AddToRoleAsync(
-                        usuario,
-                        perfil);
-
-                if (!resultadoPerfil.Succeeded)
-                {
-                    await transaction.RollbackAsync();
-
-                    _logger.LogWarning(
-                        "Falha na atribuição do perfil {Perfil}.",
-                        perfil);
-
-                    return IdentityResult.Failed(
-                        CriarErro(
-                            "Cadastro",
-                            "Não foi possível atribuir o perfil. " +
-                            "Nenhuma conta foi criada."));
-                }
-
-                // ==========================================
-                // REGISTRAR O ENTREGADOR NA LOJA
-                // ==========================================
-
-                if (dadosEntregador != null)
-                {
-                    var entregador = new EntregadorModel
+                    if (!validacao.Succeeded)
                     {
-                        LojaId = lojaId!.Value,
+                        return validacao;
+                    }
 
-                        UserId = usuario.Id,
+                    // ======================================
+                    // VALIDAR LOJA
+                    // ======================================
 
-                        Nome = usuario.Nome,
+                    if (cadastroEntregador)
+                    {
+                        var lojaValida =
+                            await _db.Lojas.AnyAsync(
+                                x => x.Id == lojaId &&
+                                     x.Ativa,
+                                cancellationToken);
 
-                        Telefone = telefone,
+                        if (!lojaValida)
+                        {
+                            return IdentityResult.Failed(
+                                CriarErro(
+                                    "Loja",
+                                    "Loja inexistente ou inativa."));
+                        }
+                    }
 
-                        Veiculo =
-                            dadosEntregador.Veiculo?.Trim(),
+                    // ======================================
+                    // PREPARAR USUÁRIO
+                    // ======================================
 
-                        PlacaVeiculo =
-                            dadosEntregador.PlacaVeiculo?.Trim(),
+                    var usuario = new ApplicationUser
+                    {
+                        UserName = cpf,
 
-                        Observacoes =
-                            dadosEntregador.Observacoes?.Trim(),
+                        Nome = nome,
 
-                        Ativo = dadosEntregador.Ativo,
+                        CPF = cpf,
 
-                        DataCadastro = DateTime.Now
+                        PhoneNumber = telefone,
+
+                        Email = email,
+
+                        EmailConfirmed = false,
+
+                        PhoneNumberConfirmed = false,
+
+                        LockoutEnabled = true,
+
+                        TwoFactorEnabled = false,
+
+                        LojaId = lojaId
                     };
 
-                    _db.Entregadores.Add(entregador);
+                    // ======================================
+                    // CRIAR CONTA NO IDENTITY
+                    // ======================================
 
-                    await _db.SaveChangesAsync(
-                        cancellationToken);
-                }
+                    var resultadoCadastro =
+                        await _userManager.CreateAsync(
+                            usuario,
+                            senha);
 
-                // ==========================================
-                // CONFIRMAR TODAS AS ALTERAÇÕES
-                // ==========================================
+                    if (!resultadoCadastro.Succeeded)
+                    {
+                        return resultadoCadastro;
+                    }
 
-                await transaction.CommitAsync(
-                    cancellationToken);
+                    // ======================================
+                    // ATRIBUIR PERFIL
+                    // ======================================
 
+                    var resultadoPerfil =
+                        await _userManager.AddToRoleAsync(
+                            usuario,
+                            perfil);
+
+                    if (!resultadoPerfil.Succeeded)
+                    {
+                        _logger.LogWarning(
+                            "Falha na atribuição do perfil {Perfil}.",
+                            perfil);
+
+                        return IdentityResult.Failed(
+                            CriarErro(
+                                "Cadastro",
+                                "Não foi possível atribuir o perfil."));
+                    }
+
+                    // ======================================
+                    // CADASTRAR REGISTRO DO ENTREGADOR
+                    // ======================================
+
+                    if (dadosEntregador != null)
+                    {
+                        var entregador =
+                            new EntregadorModel
+                            {
+                                LojaId = lojaId!.Value,
+
+                                UserId = usuario.Id,
+
+                                Nome = nome,
+
+                                Telefone = telefone,
+
+                                Veiculo =
+                                    dadosEntregador.Veiculo?.Trim(),
+
+                                PlacaVeiculo =
+                                    dadosEntregador.PlacaVeiculo?.Trim(),
+
+                                Observacoes =
+                                    dadosEntregador.Observacoes?.Trim(),
+
+                                Ativo = dadosEntregador.Ativo,
+
+                                DataCadastro = DateTime.Now
+                            };
+
+                        _db.Entregadores.Add(entregador);
+
+                        await _db.SaveChangesAsync(
+                            cancellationToken);
+                    }
+
+                    usuarioCriadoId = usuario.Id;
+
+                    return IdentityResult.Success;
+                },
+                cancellationToken);
+
+            // ==========================================
+            // AUDITORIA APÓS CONFIRMAR A TRANSAÇÃO
+            // ==========================================
+
+            if (resultado.Succeeded)
+            {
                 _logger.LogInformation(
                     "Usuário criado com sucesso. " +
                     "UserId: {UserId}, " +
                     "Perfil: {Perfil}, " +
                     "LojaId: {LojaId}",
-                    usuario.Id,
+                    usuarioCriadoId,
                     perfil,
                     lojaId);
-
-                return IdentityResult.Success;
             }
-            catch (DbUpdateException ex)
-            {
-                // Reverter todas as alterações caso
-                // alguma gravação no banco falhe.
 
-                await transaction.RollbackAsync();
-
-                _logger.LogWarning(
-                    "Falha ao cadastrar usuário. " +
-                    "Perfil: {Perfil}, " +
-                    "LojaId: {LojaId}, " +
-                    "Tipo: {ExceptionType}",
-                    perfil,
-                    lojaId,
-                    ex.GetType().Name);
-
-                return IdentityResult.Failed(
-                    CriarErro(
-                        "Cadastro",
-                        "Não foi possível salvar o usuário. " +
-                        "Verifique os dados informados."));
-            }
+            return resultado;
         }
 
         // ==========================================
