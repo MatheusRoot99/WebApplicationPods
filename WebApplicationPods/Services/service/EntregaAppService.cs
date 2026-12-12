@@ -43,7 +43,7 @@ namespace WebApplicationPods.Services.service
 
             var entregador = await _context.Entregadores
                 .Include(x => x.Usuario)
-                .FirstOrDefaultAsync(x => x.Id == entregadorId && x.Ativo);
+                .FirstOrDefaultAsync(x => x.Id == entregadorId && x.Ativo && x.LojaId == pedido.LojaId);
 
             if (entregador == null)
                 return false;
@@ -338,8 +338,14 @@ namespace WebApplicationPods.Services.service
 
         private static bool EntregaPertenceAoUsuario(PedidoModel pedido, int entregadorUserId)
         {
-            return pedido.Entregador?.Usuario != null &&
-                   pedido.Entregador.Usuario.Id == entregadorUserId;
+            return !pedido.IsDeleted &&
+                   pedido.Entregador?.Usuario != null &&
+                   pedido.Entregador.Ativo &&
+                   pedido.Entregador.LojaId == pedido.LojaId &&
+                   pedido.Entregador.Usuario.LojaId == pedido.LojaId &&
+                   pedido.Entregador.UserId == entregadorUserId &&
+                   pedido.Entregador.Usuario.Id == entregadorUserId &&
+                   pedido.Entrega?.EntregadorId == pedido.Entregador.Id;
         }
 
         private static bool StatusEh(string? atual, string esperado)

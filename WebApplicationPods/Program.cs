@@ -468,6 +468,9 @@ app.UseAuthentication();
 // Exige MFA para sessões administrativas.
 app.UseMiddleware<AdminMfaMiddleware>();
 
+// Bloqueia entregadores inativos ou sem vínculo válido.
+app.UseMiddleware<EntregadorAtivoMiddleware>();
+
 // localhost only: desliga middlewares de subdomínio
 if (!LOCALHOST_ONLY)
 {

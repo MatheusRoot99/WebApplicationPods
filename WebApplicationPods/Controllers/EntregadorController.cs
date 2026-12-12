@@ -8,7 +8,7 @@ using WebApplicationPods.Services.Interface;
 
 namespace WebApplicationPods.Controllers
 {
-    [Authorize(Roles = "Entregador,Lojista")]
+    [Authorize(Roles = "Entregador")]
     public class EntregadorController : Controller
     {
         private readonly BancoContext _context;
@@ -43,7 +43,10 @@ namespace WebApplicationPods.Controllers
                 .Where(x => !x.IsDeleted &&
                             x.Entregador != null &&
                             x.Entregador.Usuario != null &&
-                            x.Entregador.Usuario.Id == user.Id)
+                            x.Entregador.Usuario.Id == user.Id &&
+                            x.Entregador.Ativo &&
+                            x.Entregador.LojaId == x.LojaId &&
+                            x.LojaId == user.LojaId)
                 .OrderByDescending(x => x.DataPedido)
                 .ToListAsync();
 

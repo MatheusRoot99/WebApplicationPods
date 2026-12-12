@@ -2,11 +2,9 @@
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using System.Data;
 using WebApplicationPods.Data;
 using WebApplicationPods.Models;
 using WebApplicationPods.Services.Interface;
-using WebApplicationPods.Utils;
 
 namespace WebApplicationPods.Areas.PainelLojista.Controllers
 {
@@ -294,53 +292,47 @@ namespace WebApplicationPods.Areas.PainelLojista.Controllers
                 await ObterLojaAutorizadaAsync();
 
             if (!lojaId.HasValue)
-                return Forbid();
-
-            var entregador =
-                await EncontrarEntregadorSeguroAsync(
-                    id,
-                    lojaId.Value);
-
-            if (entregador?.Usuario == null)
-                return NotFound();
-
-            await using var transaction =
-                await _context.Database
-                    .BeginTransactionAsync();
-
-            try
             {
-                entregador.Ativo = !entregador.Ativo;
+                return Forbid();
+            }
 
-                var resultado =
-                    await _userManager
-                        .UpdateSecurityStampAsync(
-                            entregador.Usuario);
+            var resultado =
+                await _usuarioService
+                    .AlternarAtivoEntregadorAsync(
+                        User,
+                        lojaId.Value,
+                        id,
+                        HttpContext.RequestAborted);
 
-                if (!resultado.Succeeded)
+            if (!resultado.Succeeded)
+            {
+                if (resultado.Errors.Any(
+                        e => e.Code == "AcessoNegado"))
                 {
-                    TempData["Erro"] =
-                        "Não foi possível alterar o status.";
-
-                    return RedirectToAction(nameof(Index));
+                    return Forbid();
                 }
 
-                await _context.SaveChangesAsync();
+                if (resultado.Errors.Any(
+                        e => e.Code == "NaoEncontrado"))
+                {
+                    return NotFound();
+                }
 
-                await transaction.CommitAsync();
-
-                TempData["Sucesso"] = entregador.Ativo
-                    ? "Entregador ativado com sucesso."
-                    : "Entregador inativado com sucesso.";
-            }
-            catch (DbUpdateException)
-            {
                 TempData["Erro"] =
-                    "Não foi possível alterar o status.";
+                    string.Join(
+                        "; ",
+                        resultado.Errors.Select(
+                            e => e.Description));
+
+                return RedirectToAction(nameof(Index));
             }
+
+            TempData["Sucesso"] =
+                "Status do entregador atualizado.";
 
             return RedirectToAction(nameof(Index));
         }
+
 
         // ==========================================
         // EXCLUIR ENTREGADOR
@@ -354,107 +346,46 @@ namespace WebApplicationPods.Areas.PainelLojista.Controllers
                 await ObterLojaAutorizadaAsync();
 
             if (!lojaId.HasValue)
+            {
                 return Forbid();
+            }
 
-            await using var transaction =
-                await _context.Database
-                    .BeginTransactionAsync(
-                        IsolationLevel.Serializable);
+            var resultado =
+                await _usuarioService.ExcluirEntregadorAsync(
+                    User,
+                    lojaId.Value,
+                    id,
+                    HttpContext.RequestAborted);
 
-            try
+            if (!resultado.Succeeded)
             {
-                var entregador =
-                    await EncontrarEntregadorSeguroAsync(
-                        id,
-                        lojaId.Value);
+                if (resultado.Errors.Any(
+                        e => e.Code == "AcessoNegado"))
+                {
+                    return Forbid();
+                }
 
-                if (entregador?.Usuario == null)
+                if (resultado.Errors.Any(
+                        e => e.Code == "NaoEncontrado"))
+                {
                     return NotFound();
-
-                var usuario = entregador.Usuario;
-
-                // Preservar pedidos e históricos de entrega.
-                // Ignora filtros apenas para a verificação
-                // de integridade antes da exclusão.
-
-                var possuiPedidos =
-                    await _context.Pedidos
-                        .IgnoreQueryFilters()
-                        .AnyAsync(
-                            x => x.EntregadorId ==
-                                 entregador.Id);
-
-                var possuiEntregas =
-                    await _context.Entregas
-                        .IgnoreQueryFilters()
-                        .AnyAsync(
-                            x => x.EntregadorId ==
-                                 entregador.Id);
-
-                if (possuiPedidos || possuiEntregas)
-                {
-                    TempData["Erro"] =
-                        "Este entregador possui histórico " +
-                        "de pedidos ou entregas. " +
-                        "Utilize a opção Inativar.";
-
-                    return RedirectToAction(nameof(Index));
                 }
 
-                // Protege vínculos inconsistentes
-                // com contas responsáveis por lojas.
-
-                var possuiVinculoLoja =
-                    await _context.Lojas.AnyAsync(
-                        x => x.DonoUserId == usuario.Id);
-
-                var possuiVinculoConfig =
-                    await _context.LojaConfigs
-                        .IgnoreQueryFilters()
-                        .AnyAsync(
-                            x => x.LojistaUserId == usuario.Id);
-
-                if (possuiVinculoLoja ||
-                    possuiVinculoConfig)
-                {
-                    TempData["Erro"] =
-                        "A conta possui vínculos adicionais " +
-                        "e não pode ser excluída.";
-
-                    return RedirectToAction(nameof(Index));
-                }
-
-                // Remove o registro operacional.
-                _context.Entregadores.Remove(entregador);
-
-                await _context.SaveChangesAsync();
-
-                // Remove a conta do Identity.
-                var resultado =
-                    await _userManager.DeleteAsync(usuario);
-
-                if (!resultado.Succeeded)
-                {
-                    TempData["Erro"] =
-                        "Não foi possível excluir a conta.";
-
-                    return RedirectToAction(nameof(Index));
-                }
-
-                await transaction.CommitAsync();
-
-                TempData["Sucesso"] =
-                    "Entregador removido com sucesso.";
-            }
-            catch (DbUpdateException)
-            {
                 TempData["Erro"] =
-                    "Não foi possível excluir o entregador. " +
-                    "Existem registros vinculados à conta.";
+                    string.Join(
+                        "; ",
+                        resultado.Errors.Select(
+                            e => e.Description));
+
+                return RedirectToAction(nameof(Index));
             }
+
+            TempData["Sucesso"] =
+                "Entregador removido com sucesso.";
 
             return RedirectToAction(nameof(Index));
         }
+
 
         // ==========================================
         // LOCALIZAR ENTREGADOR COM SEGURANÇA

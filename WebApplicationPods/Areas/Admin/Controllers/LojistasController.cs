@@ -1,7 +1,6 @@
 ﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 using WebApplicationPods.Models;
 using WebApplicationPods.Services.Interface;
 using WebApplicationPods.ViewModels;
@@ -241,48 +240,41 @@ namespace WebApplicationPods.Areas.Admin.Controllers
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> Delete(int id)
         {
-            var usuario =
-                await EncontrarLojistaAsync(id);
+            var resultado =
+                await _usuarioService.ExcluirLojistaAsync(
+                    User,
+                    id,
+                    HttpContext.RequestAborted);
 
-            if (usuario == null)
+            if (!resultado.Succeeded)
             {
-                return NotFound();
-            }
+                if (resultado.Errors.Any(
+                        e => e.Code == "AcessoNegado"))
+                {
+                    return Forbid();
+                }
 
-            if (usuario.LojaId.HasValue)
-            {
+                if (resultado.Errors.Any(
+                        e => e.Code == "NaoEncontrado"))
+                {
+                    return NotFound();
+                }
+
                 TempData["Erro"] =
-                    "Este lojista está vinculado a uma loja. " +
-                    "Remova o vínculo antes de excluir a conta.";
+                    string.Join(
+                        "; ",
+                        resultado.Errors.Select(
+                            e => e.Description));
 
                 return RedirectToAction(nameof(Index));
             }
 
-            try
-            {
-                var resultado =
-                    await _userManager.DeleteAsync(usuario);
-
-                TempData[
-                    resultado.Succeeded
-                        ? "Sucesso"
-                        : "Erro"] =
-                    resultado.Succeeded
-                        ? "Lojista removido com sucesso."
-                        : string.Join(
-                            "; ",
-                            resultado.Errors.Select(
-                                x => x.Description));
-            }
-            catch (DbUpdateException)
-            {
-                TempData["Erro"] =
-                    "Não foi possível excluir o lojista. " +
-                    "Existem registros vinculados à conta.";
-            }
+            TempData["Sucesso"] =
+                "Lojista removido com sucesso.";
 
             return RedirectToAction(nameof(Index));
         }
+
 
         // ==========================================
         // LOCALIZAR EXCLUSIVAMENTE LOJISTAS

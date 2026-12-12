@@ -106,7 +106,9 @@ namespace WebApplicationPods.Services
             EntregadorEditViewModel vm,
             CancellationToken cancellationToken = default)
         {
-            return await ExecutarEdicaoAsync(
+            bool? novoStatus = null;
+            int? operadorId = null;
+            var resultado = await ExecutarEdicaoAsync(
                 async () =>
                 {
                     // ==========================================
@@ -126,6 +128,8 @@ namespace WebApplicationPods.Services
                             "AcessoNegado",
                             "Você não possui acesso a esta loja.");
                     }
+
+                    operadorId = operador.Id;
 
                     var lojaValida =
                         await _db.Lojas.AnyAsync(
@@ -269,6 +273,7 @@ namespace WebApplicationPods.Services
 
                     var statusAlterado =
                         entregador.Ativo != vm.Ativo;
+                    if (statusAlterado) novoStatus = vm.Ativo;
 
                     AplicarDadosUsuario(
                         usuario,
@@ -311,6 +316,10 @@ namespace WebApplicationPods.Services
                     return IdentityResult.Success;
                 },
                 cancellationToken);
+            if (resultado.Succeeded && novoStatus.HasValue)
+                _logger.LogInformation("Status do entregador alterado na edição. OperadorId: {OperadorId}, LojaId: {LojaId}, EntregadorId: {EntregadorId}, Ativo: {Ativo}",
+                    operadorId, lojaId, vm.Id, novoStatus.Value);
+            return resultado;
         }
 
         // ==========================================

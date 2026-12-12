@@ -13,6 +13,8 @@ using System.Net;
 using System.Net.Mail;
 using System.Threading.Tasks;
 using WebApplicationPods.Models;
+using WebApplicationPods.Data;
+using WebApplicationPods.Utils;
 using WebApplicationPods.Services.Interface;
 using WebApplicationPods.ViewModels;
 
@@ -30,6 +32,7 @@ namespace WebApplicationPods.Controllers
         private readonly IConfiguration _configuration;
         private readonly IWebHostEnvironment _environment;
         private readonly ILogger<ContaController> _logger;
+        private readonly BancoContext _db;
 
         public ContaController(
             SignInManager<ApplicationUser> signInManager,
@@ -37,7 +40,8 @@ namespace WebApplicationPods.Controllers
             IEmailSenderService emailSender,
             IConfiguration configuration,
             IWebHostEnvironment environment,
-            ILogger<ContaController> logger)
+            ILogger<ContaController> logger,
+            BancoContext db)
         {
             _signInManager = signInManager;
             _userManager = userManager;
@@ -45,6 +49,7 @@ namespace WebApplicationPods.Controllers
             _configuration = configuration;
             _environment = environment;
             _logger = logger;
+            _db = db;
         }
 
         [HttpGet, AllowAnonymous]
@@ -58,7 +63,7 @@ namespace WebApplicationPods.Controllers
                 if (user != null)
                 {
                     var roles = await _userManager.GetRolesAsync(user);
-                    if (HasPortalRole(roles))
+                    if (HasPortalRole(roles) && await EntregadorAcesso.PodeEntrarAsync(_db, user, roles, HttpContext.RequestAborted))
                         return RedirectToPortal(roles, returnUrl);
                 }
 
@@ -102,7 +107,8 @@ namespace WebApplicationPods.Controllers
 
                 var roles = await _userManager.GetRolesAsync(user);
 
-                if (!HasPortalRole(roles))
+                if (!HasPortalRole(roles) ||
+                    !await EntregadorAcesso.PodeEntrarAsync(_db, user, roles, HttpContext.RequestAborted))
                     return FalhaLogin(vm);
 
                 var mfaAtivado =
@@ -303,7 +309,8 @@ namespace WebApplicationPods.Controllers
 
             var roles = await _userManager.GetRolesAsync(user);
 
-            if (!HasPortalRole(roles))
+            if (!HasPortalRole(roles) ||
+                !await EntregadorAcesso.PodeEntrarAsync(_db, user, roles, HttpContext.RequestAborted))
             {
                 await EncerrarSessaoAsync();
 
@@ -357,7 +364,8 @@ namespace WebApplicationPods.Controllers
 
             var roles = await _userManager.GetRolesAsync(user);
 
-            return HasPortalRole(roles) ? user : null;
+            return HasPortalRole(roles) &&
+                await EntregadorAcesso.PodeEntrarAsync(_db, user, roles, HttpContext.RequestAborted) ? user : null;
         }
 
         private IActionResult FalhaLogin(LoginViewModel vm)

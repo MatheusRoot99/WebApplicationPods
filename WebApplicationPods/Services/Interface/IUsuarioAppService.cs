@@ -37,5 +37,22 @@ namespace WebApplicationPods.Services.Interface
             int usuarioId,
             string? novaSenha,
             CancellationToken cancellationToken = default);
+
+        Task<IdentityResult> ExcluirLojistaAsync(
+            ClaimsPrincipal ator,
+            int usuarioId,
+            CancellationToken cancellationToken = default);
+
+        Task<IdentityResult> ExcluirEntregadorAsync(
+            ClaimsPrincipal ator,
+            int lojaId,
+            int entregadorId,
+            CancellationToken cancellationToken = default);
+
+        Task<IdentityResult> AlternarAtivoEntregadorAsync(
+            ClaimsPrincipal ator,
+            int lojaId,
+            int entregadorId,
+            CancellationToken cancellationToken = default);
     }
 }
