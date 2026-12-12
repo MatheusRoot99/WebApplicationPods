@@ -5,86 +5,379 @@
     ViewData["Title"] = "Lojistas";
 }
 
-<h2 class="mb-3">Lojistas</h2>
+<div class="d-flex justify-content-between
+            align-items-center flex-wrap gap-3 mb-4">
 
-<p>
+    <div>
+        <h2 class="mb-1">Gerenciamento de lojistas</h2>
+
+        <p class="text-muted mb-0">
+            Gerencie as contas e credenciais dos lojistas.
+        </p>
+    </div>
+
     <a asp-area="Admin"
        asp-controller="Lojistas"
        asp-action="Create"
        class="btn btn-primary">
         + Novo lojista
     </a>
-</p>
+</div>
 
 @if (TempData["Sucesso"] is string okMsg)
 {
-    <div class="alert alert-success">@okMsg</div>
+    <div class="alert alert-success">
+        @okMsg
+    </div>
 }
+
 @if (TempData["Erro"] is string errMsg)
 {
-    <div class="alert alert-danger">@errMsg</div>
+    <div class="alert alert-danger">
+        @errMsg
+    </div>
 }
 
-<table class="table table-striped table-bordered table-sm align-middle">
-    <thead class="table-light">
-        <tr>
-            <th>Nome</th>
-            <th>CPF</th>
-            <th>Telefone</th>
-            <th>E-mail</th>
-            <th style="width: 260px;">Ações</th>
-        </tr>
-    </thead>
-    <tbody>
-        @foreach (var u in Model)
-        {
-            <tr>
-                <td>@u.Nome</td>
-                <td>@u.CPF</td>
-                <td>@u.PhoneNumber</td>
-                <td>@u.Email</td>
-                <td>
-                    <div class="d-flex flex-wrap gap-1">
-                        <a asp-area="Admin"
-                           asp-controller="Lojistas"
-                           asp-action="Edit"
-                           asp-route-id="@u.Id"
-                           class="btn btn-sm btn-secondary">
-                            Editar
-                        </a>
+<div class="card shadow-sm">
 
-                        <!-- Reset de senha -->
-                        <form asp-area="Admin"
-                              asp-controller="Lojistas"
-                              asp-action="ResetSenha"
-                              method="post"
-                              class="d-flex align-items-center gap-1">
-                            @Html.AntiForgeryToken()
-                            <input type="hidden" name="id" value="@u.Id" />
-                            <input type="password"
-                                   name="novaSenha"
-                                   class="form-control form-control-sm"
-                                   placeholder="Nova senha" />
-                            <button type="submit" class="btn btn-sm btn-warning">
-                                Resetar
-                            </button>
-                        </form>
+    <div class="card-header">
+        <strong>Lojistas cadastrados</strong>
+    </div>
 
-                        <!-- Delete -->
-                        <form asp-area="Admin"
-                              asp-controller="Lojistas"
-                              asp-action="Delete"
-                              method="post"
-                              onsubmit="return confirm('Remover este lojista?');">
-                            @Html.AntiForgeryToken()
-                            <input type="hidden" name="id" value="@u.Id" />
-                            <button type="submit" class="btn btn-sm btn-danger">
-                                Excluir
-                            </button>
-                        </form>
+    <div class="table-responsive">
+
+        <table class="table table-hover align-middle mb-0">
+
+            <thead>
+                <tr>
+                    <th>Nome</th>
+                    <th>CPF</th>
+                    <th>Telefone</th>
+                    <th>E-mail</th>
+                    <th>Loja</th>
+                    <th>MFA</th>
+                    <th>Ações</th>
+                </tr>
+            </thead>
+
+            <tbody>
+
+                @foreach (var u in Model)
+                {
+                    <tr>
+
+                        <td class="fw-semibold">
+                            @u.Nome
+                        </td>
+
+                        <td>@u.CPF</td>
+
+                        <td>@u.PhoneNumber</td>
+
+                        <td>
+                            @u.Email
+
+                            @if (u.EmailConfirmed)
+                            {
+                                <span class="badge bg-success">
+                                    Confirmado
+                                </span>
+                            }
+                        </td>
+
+                        <td>
+
+                            @if (u.LojaId.HasValue)
+                            {
+                                <span class="badge bg-success">
+                                    Vinculado
+                                </span>
+                            }
+                            else
+                            {
+                                <span class="badge bg-secondary">
+                                    Sem vínculo
+                                </span>
+                            }
+
+                        </td>
+
+                        <td>
+
+                            @if (u.TwoFactorEnabled)
+                            {
+                                <span class="badge bg-success">
+                                    Ativo
+                                </span>
+                            }
+                            else
+                            {
+                                <span class="badge bg-secondary">
+                                    Não configurado
+                                </span>
+                            }
+
+                        </td>
+
+                        <td>
+
+                            <div class="d-flex flex-wrap gap-2">
+
+                                <!-- EDITAR -->
+
+                                <a asp-area="Admin"
+                                   asp-controller="Lojistas"
+                                   asp-action="Edit"
+                                   asp-route-id="@u.Id"
+                                   class="btn btn-sm btn-outline-primary">
+
+                                    Editar
+
+                                </a>
+
+                                <!-- REDEFINIR SENHA -->
+
+                                <button type="button"
+                                        class="btn btn-sm btn-outline-warning"
+                                        data-bs-toggle="modal"
+                                        data-bs-target="#modalRedefinirSenha"
+                                        data-user-id="@u.Id"
+                                        data-user-nome="@u.Nome">
+
+                                    Redefinir senha
+
+                                </button>
+
+                                <!-- EXCLUIR -->
+                                @if (!u.LojaId.HasValue)
+                                {
+                                    <form asp-area="Admin"
+                                          asp-controller="Lojistas"
+                                          asp-action="Delete"
+                                          method="post"
+                                          onsubmit="return confirm('Remover este lojista?');">
+
+                                        @Html.AntiForgeryToken()
+
+                                        <input type="hidden"
+                                               name="id"
+                                               value="@u.Id" />
+
+                                        <button type="submit"
+                                                class="btn btn-sm btn-outline-danger">
+
+                                            Excluir
+
+                                        </button>
+
+                                    </form>
+                                }
+
+                            </div>
+
+                        </td>
+
+                    </tr>
+                }
+
+                @if (!Model.Any())
+                {
+                    <tr>
+                        <td colspan="7"
+                            class="text-center text-muted py-5">
+
+                            Nenhum lojista cadastrado.
+
+                        </td>
+                    </tr>
+                }
+
+            </tbody>
+
+        </table>
+
+    </div>
+
+</div>
+
+<!-- ==========================================
+     MODAL DE REDEFINIÇÃO DE SENHA
+     ========================================== -->
+
+<div class="modal fade"
+     id="modalRedefinirSenha"
+     tabindex="-1"
+     aria-labelledby="tituloModalSenha"
+     aria-hidden="true">
+
+    <div class="modal-dialog modal-dialog-centered">
+
+        <div class="modal-content">
+
+            <form asp-area="Admin"
+                  asp-controller="Lojistas"
+                  asp-action="ResetSenha"
+                  method="post"
+                  autocomplete="off">
+
+                @Html.AntiForgeryToken()
+
+                <div class="modal-header">
+
+                    <h5 class="modal-title"
+                        id="tituloModalSenha">
+
+                        Redefinir senha
+
+                    </h5>
+
+                    <button type="button"
+                            class="btn-close"
+                            data-bs-dismiss="modal"
+                            aria-label="Fechar">
+                    </button>
+
+                </div>
+
+                <div class="modal-body">
+
+                    <input type="hidden"
+                           name="id"
+                           id="resetUsuarioId" />
+
+                    <p class="mb-3">
+
+                        Você está redefinindo a senha de:
+
+                        <strong id="resetUsuarioNome"
+                                class="d-block mt-1">
+                        </strong>
+
+                    </p>
+
+                    <div class="alert alert-warning small">
+
+                        A senha anterior deixará de funcionar.
+                        As sessões existentes serão invalidadas
+                        na próxima validação de segurança.
+
+                        O autenticador MFA, caso configurado,
+                        será preservado.
+
                     </div>
-                </td>
-            </tr>
-        }
-    </tbody>
-</table>
+
+                    <div class="mb-3">
+
+                        <label for="resetNovaSenha"
+                               class="form-label">
+
+                            Nova senha
+
+                        </label>
+
+                        <input type="password"
+                               name="novaSenha"
+                               id="resetNovaSenha"
+                               class="form-control"
+                               minlength="12"
+                               maxlength="1024"
+                               autocomplete="new-password"
+                               required />
+
+                        <div class="form-text">
+
+                            Utilize pelo menos 12 caracteres
+                            e respeite a política de segurança
+                            do sistema.
+
+                        </div>
+
+                    </div>
+
+                </div>
+
+                <div class="modal-footer">
+
+                    <button type="button"
+                            class="btn btn-secondary"
+                            data-bs-dismiss="modal">
+
+                        Cancelar
+
+                    </button>
+
+                    <button type="submit"
+                            class="btn btn-warning">
+
+                        Confirmar redefinição
+
+                    </button>
+
+                </div>
+
+            </form>
+
+        </div>
+
+    </div>
+
+</div>
+
+@section Scripts {
+
+    <script>
+
+        document.addEventListener(
+            'DOMContentLoaded',
+            function () {
+
+                const modal = document.getElementById(
+                    'modalRedefinirSenha');
+
+                const campoId = document.getElementById(
+                    'resetUsuarioId');
+
+                const campoNome = document.getElementById(
+                    'resetUsuarioNome');
+
+                const campoSenha = document.getElementById(
+                    'resetNovaSenha');
+
+                if (!modal) {
+                    return;
+                }
+
+                modal.addEventListener(
+                    'show.bs.modal',
+                    function (event) {
+
+                        const botao = event.relatedTarget;
+
+                        campoId.value = botao?.dataset.userId ?? '';
+
+                        campoNome.textContent =
+                            botao?.dataset.userNome ?? '';
+
+                        campoSenha.value = '';
+                    });
+
+                modal.addEventListener(
+                    'shown.bs.modal',
+                    function () {
+                        campoSenha.focus();
+                    });
+
+                modal.addEventListener(
+                    'hidden.bs.modal',
+                    function () {
+
+                        campoId.value = '';
+
+                        campoNome.textContent = '';
+
+                        campoSenha.value = '';
+                    });
+            });
+
+    </script>
+}

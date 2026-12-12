@@ -31,5 +31,11 @@ namespace WebApplicationPods.Services.Interface
             int lojaId,
             EntregadorEditViewModel vm,
             CancellationToken cancellationToken = default);
+
+        Task<IdentityResult> RedefinirSenhaLojistaAsync(
+            ClaimsPrincipal ator,
+            int usuarioId,
+            string? novaSenha,
+            CancellationToken cancellationToken = default);
     }
 }

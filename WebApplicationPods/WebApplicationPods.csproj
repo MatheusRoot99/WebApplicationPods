@@ -8,6 +8,14 @@
   </PropertyGroup>
 
 	<ItemGroup>
+	  <Compile Remove="Services\service\UsuarioAppService.Edicao.cs" />
+	</ItemGroup>
+
+	<ItemGroup>
+	  <None Include="Services\service\UsuarioAppService.Edicao.cs" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<!-- Dependências principais do Entity Framework -->
 		<PackageReference Include="Microsoft.AspNetCore.SignalR" Version="1.2.0" />
 		<PackageReference Include="Microsoft.EntityFrameworkCore" Version="9.0.0" />

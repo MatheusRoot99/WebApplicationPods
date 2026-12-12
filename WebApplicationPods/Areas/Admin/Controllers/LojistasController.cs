@@ -4,7 +4,6 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using WebApplicationPods.Models;
 using WebApplicationPods.Services.Interface;
-using WebApplicationPods.Utils;
 using WebApplicationPods.ViewModels;
 
 namespace WebApplicationPods.Areas.Admin.Controllers
@@ -35,15 +34,14 @@ namespace WebApplicationPods.Areas.Admin.Controllers
                 await _userManager.GetUsersInRoleAsync(
                     "Lojista");
 
-            var lojistas = new List<ApplicationUser>();
+            var lojistas =
+                new List<ApplicationUser>();
 
             foreach (var usuario in usuarios)
             {
                 var roles =
                     await _userManager.GetRolesAsync(usuario);
 
-                // Não apresentar contas com privilégios
-                // adicionais neste gerenciamento.
                 if (roles.Count == 1 &&
                     roles.Contains("Lojista"))
                 {
@@ -58,14 +56,19 @@ namespace WebApplicationPods.Areas.Admin.Controllers
         }
 
         // ==========================================
-        // CADASTRAR LOJISTA
+        // TELA DE CADASTRO
         // ==========================================
 
         [HttpGet]
         public IActionResult Create()
         {
-            return View(new LojistaCreateViewModel());
+            return View(
+                new LojistaCreateViewModel());
         }
+
+        // ==========================================
+        // CADASTRAR LOJISTA
+        // ==========================================
 
         [HttpPost]
         [ValidateAntiForgeryToken]
@@ -89,23 +92,7 @@ namespace WebApplicationPods.Areas.Admin.Controllers
 
             if (!resultado.Succeeded)
             {
-                foreach (var erro in resultado.Errors)
-                {
-                    var campo = erro.Code switch
-                    {
-                        "Nome" => nameof(vm.Nome),
-                        "CPF" => nameof(vm.CPF),
-                        "PhoneNumber" => nameof(vm.PhoneNumber),
-                        "Email" => nameof(vm.Email),
-                        "Password" => nameof(vm.Password),
-
-                        _ => string.Empty
-                    };
-
-                    ModelState.AddModelError(
-                        campo,
-                        erro.Description);
-                }
+                AdicionarErros(resultado);
 
                 return View(vm);
             }
@@ -117,7 +104,7 @@ namespace WebApplicationPods.Areas.Admin.Controllers
         }
 
         // ==========================================
-        // EDITAR LOJISTA
+        // TELA DE EDIÇÃO
         // ==========================================
 
         [HttpGet]
@@ -143,10 +130,14 @@ namespace WebApplicationPods.Areas.Admin.Controllers
             return View(vm);
         }
 
+        // ==========================================
+        // EDITAR LOJISTA
+        // ==========================================
+
         [HttpPost]
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> Edit(
-    LojistaEditViewModel vm)
+            LojistaEditViewModel vm)
         {
             if (!ModelState.IsValid)
             {
@@ -173,21 +164,7 @@ namespace WebApplicationPods.Areas.Admin.Controllers
                     return NotFound();
                 }
 
-                foreach (var erro in resultado.Errors)
-                {
-                    var campo = erro.Code switch
-                    {
-                        "Nome" => nameof(vm.Nome),
-                        "CPF" => nameof(vm.CPF),
-                        "PhoneNumber" => nameof(vm.PhoneNumber),
-                        "Email" => nameof(vm.Email),
-                        _ => string.Empty
-                    };
-
-                    ModelState.AddModelError(
-                        campo,
-                        erro.Description);
-                }
+                AdicionarErros(resultado);
 
                 return View(vm);
             }
@@ -199,7 +176,7 @@ namespace WebApplicationPods.Areas.Admin.Controllers
         }
 
         // ==========================================
-        // REDEFINIR SENHA
+        // REDEFINIR SENHA DE LOJISTA
         // ==========================================
 
         [HttpPost]
@@ -208,50 +185,50 @@ namespace WebApplicationPods.Areas.Admin.Controllers
             int id,
             string? novaSenha)
         {
-            var usuario =
-                await EncontrarLojistaAsync(id);
-
-            if (usuario == null)
-            {
-                return NotFound();
-            }
-
-            var tamanhoMinimo =
-                _userManager.Options.Password.RequiredLength;
-
-            if (string.IsNullOrWhiteSpace(novaSenha) ||
-                novaSenha.Length < tamanhoMinimo ||
-                novaSenha.Length > 1024)
+            if (!ModelState.IsValid)
             {
                 TempData["Erro"] =
-                    $"A senha deve possuir pelo menos " +
-                    $"{tamanhoMinimo} caracteres " +
-                    "e no máximo 1024.";
+                    "Não foi possível processar os dados " +
+                    "da redefinição de senha.";
 
                 return RedirectToAction(nameof(Index));
             }
 
-            var token =
-                await _userManager
-                    .GeneratePasswordResetTokenAsync(
-                        usuario);
-
             var resultado =
-                await _userManager.ResetPasswordAsync(
-                    usuario,
-                    token,
-                    novaSenha);
+                await _usuarioService
+                    .RedefinirSenhaLojistaAsync(
+                        User,
+                        id,
+                        novaSenha,
+                        HttpContext.RequestAborted);
 
-            TempData[
-                resultado.Succeeded
-                    ? "Sucesso"
-                    : "Erro"] =
-                resultado.Succeeded
-                    ? "Senha redefinida com sucesso."
-                    : string.Join(
+            if (!resultado.Succeeded)
+            {
+                if (resultado.Errors.Any(
+                        x => x.Code == "AcessoNegado"))
+                {
+                    return Forbid();
+                }
+
+                if (resultado.Errors.Any(
+                        x => x.Code == "NaoEncontrado"))
+                {
+                    return NotFound();
+                }
+
+                TempData["Erro"] =
+                    string.Join(
                         "; ",
                         resultado.Errors.Select(
                             x => x.Description));
+
+                return RedirectToAction(nameof(Index));
+            }
+
+            TempData["Sucesso"] =
+                "Senha redefinida com sucesso. " +
+                "As sessões anteriores do lojista " +
+                "serão invalidadas.";
 
             return RedirectToAction(nameof(Index));
         }
@@ -272,8 +249,6 @@ namespace WebApplicationPods.Areas.Admin.Controllers
                 return NotFound();
             }
 
-            // Evita excluir diretamente um usuário
-            // que ainda esteja vinculado a uma loja.
             if (usuario.LojaId.HasValue)
             {
                 TempData["Erro"] =
@@ -333,8 +308,6 @@ namespace WebApplicationPods.Areas.Admin.Controllers
             var roles =
                 await _userManager.GetRolesAsync(usuario);
 
-            // Este controller não pode modificar
-            // administradores, clientes ou entregadores.
             if (roles.Count != 1 ||
                 !roles.Contains("Lojista"))
             {
@@ -342,6 +315,31 @@ namespace WebApplicationPods.Areas.Admin.Controllers
             }
 
             return usuario;
+        }
+
+        // ==========================================
+        // TRATAMENTO PADRONIZADO DE ERROS
+        // ==========================================
+
+        private void AdicionarErros(
+            IdentityResult resultado)
+        {
+            foreach (var erro in resultado.Errors)
+            {
+                var campo = erro.Code switch
+                {
+                    "Nome" => "Nome",
+                    "CPF" => "CPF",
+                    "PhoneNumber" => "PhoneNumber",
+                    "Email" => "Email",
+                    "Password" => "Password",
+                    _ => string.Empty
+                };
+
+                ModelState.AddModelError(
+                    campo,
+                    erro.Description);
+            }
         }
     }
 }
