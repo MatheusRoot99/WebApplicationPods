@@ -1,5 +1,7 @@
 ﻿using Microsoft.AspNetCore.Identity;
+using System.Security.Claims;
 using WebApplicationPods.Models;
+using WebApplicationPods.ViewModels;
 
 namespace WebApplicationPods.Services.Interface
 {
@@ -17,6 +19,17 @@ namespace WebApplicationPods.Services.Interface
         Task<IdentityResult> CriarEntregadorAsync(
             int lojaId,
             EntregadorCreateViewModel vm,
+            CancellationToken cancellationToken = default);
+
+        Task<IdentityResult> EditarLojistaAsync(
+            ClaimsPrincipal ator,
+            LojistaEditViewModel vm,
+            CancellationToken cancellationToken = default);
+
+        Task<IdentityResult> EditarEntregadorAsync(
+            ClaimsPrincipal ator,
+            int lojaId,
+            EntregadorEditViewModel vm,
             CancellationToken cancellationToken = default);
     }
 }

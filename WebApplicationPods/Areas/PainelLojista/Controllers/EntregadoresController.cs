@@ -235,253 +235,51 @@ namespace WebApplicationPods.Areas.PainelLojista.Controllers
         [HttpPost]
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> Edit(
-            EntregadorEditViewModel vm)
+    EntregadorEditViewModel vm)
         {
             var lojaId =
                 await ObterLojaAutorizadaAsync();
 
             if (!lojaId.HasValue)
+            {
                 return Forbid();
-
-            var entregador =
-                await EncontrarEntregadorSeguroAsync(
-                    vm.Id,
-                    lojaId.Value);
-
-            if (entregador?.Usuario == null)
-                return NotFound();
-
-            // Não confiar no UserId enviado pelo formulário.
-            var usuario = entregador.Usuario;
-
-            if (!ModelState.IsValid)
-                return View(vm);
-
-            var nome =
-                (vm.Nome ?? string.Empty).Trim();
-
-            var cpf =
-                ApenasDigitos(vm.CPF);
-
-            var telefone =
-                NormalizarTelefone(vm.PhoneNumber);
-
-            var email =
-                string.IsNullOrWhiteSpace(vm.Email)
-                    ? null
-                    : vm.Email.Trim();
-
-            // ==========================================
-            // VALIDAR DADOS
-            // ==========================================
-
-            if (string.IsNullOrWhiteSpace(nome) ||
-                nome.Length > 150)
-            {
-                ModelState.AddModelError(
-                    nameof(vm.Nome),
-                    "Informe um nome válido.");
-            }
-
-            if (!CpfValidator.EhCpfValido(cpf))
-            {
-                ModelState.AddModelError(
-                    nameof(vm.CPF),
-                    "CPF inválido.");
-            }
-
-            if (telefone.Length is not (10 or 11))
-            {
-                ModelState.AddModelError(
-                    nameof(vm.PhoneNumber),
-                    "Informe um telefone válido com DDD.");
-            }
-
-            if (email != null && email.Length > 254)
-            {
-                ModelState.AddModelError(
-                    nameof(vm.Email),
-                    "E-mail inválido.");
             }
 
             if (!ModelState.IsValid)
+            {
                 return View(vm);
-
-            // ==========================================
-            // VERIFICAR DUPLICIDADES
-            // ==========================================
-
-            var cpfIndisponivel =
-                await _userManager.Users.AnyAsync(
-                    x => x.Id != usuario.Id &&
-                         (x.CPF == cpf ||
-                          x.PhoneNumber == cpf ||
-                          x.PhoneNumber == "55" + cpf ||
-                          x.PhoneNumber == "+55" + cpf));
-
-            if (cpfIndisponivel)
-            {
-                ModelState.AddModelError(
-                    nameof(vm.CPF),
-                    "CPF indisponível ou já cadastrado.");
             }
 
-            var telefoneIndisponivel =
-                await _userManager.Users.AnyAsync(
-                    x => x.Id != usuario.Id &&
-                         (x.CPF == telefone ||
-                          x.PhoneNumber == telefone ||
-                          x.PhoneNumber == "55" + telefone ||
-                          x.PhoneNumber == "+55" + telefone));
+            var resultado =
+                await _usuarioService.EditarEntregadorAsync(
+                    User,
+                    lojaId.Value,
+                    vm,
+                    HttpContext.RequestAborted);
 
-            if (telefoneIndisponivel)
+            if (!resultado.Succeeded)
             {
-                ModelState.AddModelError(
-                    nameof(vm.PhoneNumber),
-                    "Telefone indisponível ou já cadastrado.");
-            }
-
-            if (email != null)
-            {
-                var emailNormalizado =
-                    _userManager.NormalizeEmail(email);
-
-                var emailIndisponivel =
-                    await _userManager.Users.AnyAsync(
-                        x => x.Id != usuario.Id &&
-                             x.NormalizedEmail ==
-                                 emailNormalizado);
-
-                if (emailIndisponivel)
+                if (resultado.Errors.Any(
+                        x => x.Code == "AcessoNegado"))
                 {
-                    ModelState.AddModelError(
-                        nameof(vm.Email),
-                        "E-mail já cadastrado.");
-                }
-            }
-
-            if (!ModelState.IsValid)
-                return View(vm);
-
-            // ==========================================
-            // IDENTIFICAR ALTERAÇÕES SENSÍVEIS
-            // ==========================================
-
-            var cpfAlterado =
-                !string.Equals(
-                    usuario.CPF,
-                    cpf,
-                    StringComparison.Ordinal);
-
-            var telefoneAlterado =
-                !string.Equals(
-                    usuario.PhoneNumber,
-                    telefone,
-                    StringComparison.Ordinal);
-
-            var emailAlterado =
-                !string.Equals(
-                    usuario.Email,
-                    email,
-                    StringComparison.Ordinal);
-
-            var statusAlterado =
-                entregador.Ativo != vm.Ativo;
-
-            await using var transaction =
-                await _context.Database
-                    .BeginTransactionAsync();
-
-            try
-            {
-                // ==========================================
-                // ATUALIZAR USUÁRIO
-                // ==========================================
-
-                usuario.Nome = nome;
-
-                usuario.CPF = cpf;
-
-                if (cpfAlterado)
-                {
-                    usuario.UserName = cpf;
+                    return Forbid();
                 }
 
-                usuario.PhoneNumber = telefone;
-
-                if (telefoneAlterado)
+                if (resultado.Errors.Any(
+                        x => x.Code == "NaoEncontrado"))
                 {
-                    usuario.PhoneNumberConfirmed = false;
+                    return NotFound();
                 }
 
-                if (emailAlterado)
-                {
-                    usuario.Email = email;
-
-                    usuario.EmailConfirmed = false;
-                }
-
-                // Invalidar sessões anteriores quando
-                // houver alterações sensíveis.
-                if (cpfAlterado ||
-                    telefoneAlterado ||
-                    emailAlterado ||
-                    statusAlterado)
-                {
-                    usuario.SecurityStamp =
-                        Guid.NewGuid().ToString();
-                }
-
-                // Não permitir alteração de LojaId,
-                // UserId ou perfil por este formulário.
-
-                // ==========================================
-                // ATUALIZAR REGISTRO DO ENTREGADOR
-                // ==========================================
-
-                entregador.Nome = nome;
-
-                entregador.Telefone = telefone;
-
-                entregador.Veiculo =
-                    vm.Veiculo?.Trim();
-
-                entregador.PlacaVeiculo =
-                    vm.PlacaVeiculo?.Trim();
-
-                entregador.Observacoes =
-                    vm.Observacoes?.Trim();
-
-                entregador.Ativo = vm.Ativo;
-
-                var resultado =
-                    await _userManager.UpdateAsync(usuario);
-
-                if (!resultado.Succeeded)
-                {
-                    AdicionarErros(resultado);
-
-                    return View(vm);
-                }
-
-                await _context.SaveChangesAsync();
-
-                await transaction.CommitAsync();
-
-                TempData["Sucesso"] =
-                    "Entregador atualizado com sucesso.";
-
-                return RedirectToAction(nameof(Index));
-            }
-            catch (DbUpdateException)
-            {
-                ModelState.AddModelError(
-                    string.Empty,
-                    "Não foi possível atualizar o entregador. " +
-                    "Verifique os dados e tente novamente.");
+                AdicionarErros(resultado);
 
                 return View(vm);
             }
+
+            TempData["Sucesso"] =
+                "Entregador atualizado com sucesso.";
+
+            return RedirectToAction(nameof(Index));
         }
 
         // ==========================================
@@ -706,7 +504,7 @@ namespace WebApplicationPods.Areas.PainelLojista.Controllers
         // ==========================================
 
         private void AdicionarErros(
-            IdentityResult resultado)
+    IdentityResult resultado)
         {
             foreach (var erro in resultado.Errors)
             {
@@ -717,6 +515,9 @@ namespace WebApplicationPods.Areas.PainelLojista.Controllers
                     "PhoneNumber" => "PhoneNumber",
                     "Email" => "Email",
                     "Password" => "Password",
+                    "Veiculo" => "Veiculo",
+                    "PlacaVeiculo" => "PlacaVeiculo",
+                    "Observacoes" => "Observacoes",
                     _ => string.Empty
                 };
 
@@ -729,30 +530,5 @@ namespace WebApplicationPods.Areas.PainelLojista.Controllers
         // ==========================================
         // NORMALIZAÇÃO
         // ==========================================
-
-        private static string ApenasDigitos(
-            string? valor)
-        {
-            return new string(
-                (valor ?? string.Empty)
-                    .Where(c => c >= '0' && c <= '9')
-                    .ToArray());
-        }
-
-        private static string NormalizarTelefone(
-            string? telefone)
-        {
-            var digitos = ApenasDigitos(telefone);
-
-            if ((digitos.Length is 12 or 13) &&
-                digitos.StartsWith(
-                    "55",
-                    StringComparison.Ordinal))
-            {
-                digitos = digitos[2..];
-            }
-
-            return digitos;
-        }
     }
 }

@@ -146,190 +146,46 @@ namespace WebApplicationPods.Areas.Admin.Controllers
         [HttpPost]
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> Edit(
-            LojistaEditViewModel vm)
+    LojistaEditViewModel vm)
         {
             if (!ModelState.IsValid)
             {
                 return View(vm);
             }
 
-            var usuario =
-                await EncontrarLojistaAsync(vm.Id);
-
-            if (usuario == null)
-            {
-                return NotFound();
-            }
-
-            var cpf =
-                vm.CPF.ApenasDigitos();
-
-            var telefone =
-                vm.PhoneNumber.ApenasDigitos();
-
-            if ((telefone.Length is 12 or 13) &&
-                telefone.StartsWith(
-                    "55",
-                    StringComparison.Ordinal))
-            {
-                telefone = telefone[2..];
-            }
-
-            // ==========================================
-            // VALIDAR OS DADOS
-            // ==========================================
-
-            if (!CpfValidator.EhCpfValido(cpf))
-            {
-                ModelState.AddModelError(
-                    nameof(vm.CPF),
-                    "CPF inválido.");
-            }
-
-            if (telefone.Length is not (10 or 11))
-            {
-                ModelState.AddModelError(
-                    nameof(vm.PhoneNumber),
-                    "Informe um telefone válido com DDD.");
-            }
-
-            if (!ModelState.IsValid)
-            {
-                return View(vm);
-            }
-
-            // ==========================================
-            // VERIFICAR DUPLICIDADES
-            // ==========================================
-
-            var cpfIndisponivel =
-                await _userManager.Users.AnyAsync(
-                    x => x.Id != usuario.Id &&
-                         (x.CPF == cpf ||
-                          x.PhoneNumber == cpf ||
-                          x.PhoneNumber == "55" + cpf ||
-                          x.PhoneNumber == "+55" + cpf));
-
-            if (cpfIndisponivel)
-            {
-                ModelState.AddModelError(
-                    nameof(vm.CPF),
-                    "CPF indisponível ou já cadastrado.");
-            }
-
-            var telefoneIndisponivel =
-                await _userManager.Users.AnyAsync(
-                    x => x.Id != usuario.Id &&
-                         (x.PhoneNumber == telefone ||
-                          x.CPF == telefone ||
-                          x.PhoneNumber == "55" + telefone ||
-                          x.PhoneNumber == "+55" + telefone));
-
-            if (telefoneIndisponivel)
-            {
-                ModelState.AddModelError(
-                    nameof(vm.PhoneNumber),
-                    "Telefone indisponível ou já cadastrado.");
-            }
-
-            var novoEmail =
-                string.IsNullOrWhiteSpace(vm.Email)
-                    ? null
-                    : vm.Email.Trim();
-
-            if (novoEmail != null)
-            {
-                var emailNormalizado =
-                    _userManager.NormalizeEmail(novoEmail);
-
-                var emailIndisponivel =
-                    await _userManager.Users.AnyAsync(
-                        x => x.Id != usuario.Id &&
-                             x.NormalizedEmail ==
-                                 emailNormalizado);
-
-                if (emailIndisponivel)
-                {
-                    ModelState.AddModelError(
-                        nameof(vm.Email),
-                        "E-mail já cadastrado.");
-                }
-            }
-
-            if (!ModelState.IsValid)
-            {
-                return View(vm);
-            }
-
-            // ==========================================
-            // IDENTIFICAR ALTERAÇÕES SENSÍVEIS
-            // ==========================================
-
-            var cpfAlterado =
-                !string.Equals(
-                    usuario.CPF,
-                    cpf,
-                    StringComparison.Ordinal);
-
-            var telefoneAlterado =
-                !string.Equals(
-                    usuario.PhoneNumber,
-                    telefone,
-                    StringComparison.Ordinal);
-
-            var emailAlterado =
-                !string.Equals(
-                    usuario.Email,
-                    novoEmail,
-                    StringComparison.Ordinal);
-
-            // ==========================================
-            // ATUALIZAR USUÁRIO
-            // ==========================================
-
-            usuario.Nome = vm.Nome.Trim();
-
-            usuario.CPF = cpf;
-
-            // Mantém o UserName consistente com o CPF.
-            if (cpfAlterado)
-            {
-                usuario.UserName = cpf;
-            }
-
-            usuario.PhoneNumber = telefone;
-
-            if (telefoneAlterado)
-            {
-                usuario.PhoneNumberConfirmed = false;
-            }
-
-            if (emailAlterado)
-            {
-                usuario.Email = novoEmail;
-
-                usuario.EmailConfirmed = false;
-            }
-
-            // Alterações de credenciais devem invalidar
-            // as sessões anteriores.
-            if (cpfAlterado ||
-                telefoneAlterado ||
-                emailAlterado)
-            {
-                usuario.SecurityStamp =
-                    Guid.NewGuid().ToString();
-            }
-
             var resultado =
-                await _userManager.UpdateAsync(usuario);
+                await _usuarioService.EditarLojistaAsync(
+                    User,
+                    vm,
+                    HttpContext.RequestAborted);
 
             if (!resultado.Succeeded)
             {
+                if (resultado.Errors.Any(
+                        x => x.Code == "AcessoNegado"))
+                {
+                    return Forbid();
+                }
+
+                if (resultado.Errors.Any(
+                        x => x.Code == "NaoEncontrado"))
+                {
+                    return NotFound();
+                }
+
                 foreach (var erro in resultado.Errors)
                 {
+                    var campo = erro.Code switch
+                    {
+                        "Nome" => nameof(vm.Nome),
+                        "CPF" => nameof(vm.CPF),
+                        "PhoneNumber" => nameof(vm.PhoneNumber),
+                        "Email" => nameof(vm.Email),
+                        _ => string.Empty
+                    };
+
                     ModelState.AddModelError(
-                        string.Empty,
+                        campo,
                         erro.Description);
                 }
 

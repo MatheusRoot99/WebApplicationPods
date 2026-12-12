@@ -8,7 +8,7 @@ using WebApplicationPods.Utils;
 
 namespace WebApplicationPods.Services
 {
-    public sealed class UsuarioAppService : IUsuarioAppService
+    public sealed partial class UsuarioAppService : IUsuarioAppService
     {
         private readonly UserManager<ApplicationUser> _userManager;
         private readonly RoleManager<IdentityRole<int>> _roleManager;
