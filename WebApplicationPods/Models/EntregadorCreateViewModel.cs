@@ -4,26 +4,32 @@ namespace WebApplicationPods.Models
 {
     public class EntregadorCreateViewModel
     {
-        [Required]
+        [Required(ErrorMessage = "Informe o nome.")]
         [StringLength(150)]
         [Display(Name = "Nome")]
         public string Nome { get; set; } = string.Empty;
 
-        [Required]
+        [Required(ErrorMessage = "Informe o CPF.")]
         [StringLength(11, MinimumLength = 11)]
         [Display(Name = "CPF (apenas dígitos)")]
         public string CPF { get; set; } = string.Empty;
 
-        [Required]
-        [Display(Name = "Telefone (apenas dígitos)")]
+        [Required(ErrorMessage = "Informe o telefone.")]
+        [StringLength(25)]
+        [Display(Name = "Telefone (com DDD)")]
         public string PhoneNumber { get; set; } = string.Empty;
 
-        [EmailAddress]
+        [EmailAddress(ErrorMessage = "Informe um e-mail válido.")]
+        [StringLength(254)]
         [Display(Name = "E-mail")]
         public string? Email { get; set; }
 
-        [Required]
-        [MinLength(6)]
+        [Required(ErrorMessage = "Informe a senha.")]
+        [MinLength(
+            12,
+            ErrorMessage =
+                "A senha deve possuir pelo menos 12 caracteres.")]
+        [StringLength(1024)]
         [DataType(DataType.Password)]
         [Display(Name = "Senha")]
         public string Password { get; set; } = string.Empty;

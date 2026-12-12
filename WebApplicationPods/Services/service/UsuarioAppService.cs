@@ -31,7 +31,7 @@ namespace WebApplicationPods.Services
         // CADASTRO DE USUÁRIOS
         // ==========================================
 
-        public async Task<IdentityResult> CriarAsync(
+        public Task<IdentityResult> CriarAsync(
             string nome,
             string cpf,
             string telefone,
@@ -39,6 +39,63 @@ namespace WebApplicationPods.Services
             string senha,
             string? perfil,
             CancellationToken cancellationToken = default)
+        {
+            return CriarInternoAsync(
+                nome,
+                cpf,
+                telefone,
+                email,
+                senha,
+                perfil,
+                null,
+                null,
+                cancellationToken);
+        }
+
+        // ==========================================
+        // CADASTRO DE ENTREGADORES
+        // ==========================================
+
+        public Task<IdentityResult> CriarEntregadorAsync(
+            int lojaId,
+            EntregadorCreateViewModel vm,
+            CancellationToken cancellationToken = default)
+        {
+            if (lojaId <= 0)
+            {
+                return Task.FromResult(
+                    IdentityResult.Failed(
+                        CriarErro(
+                            "Loja",
+                            "Loja inválida.")));
+            }
+
+            return CriarInternoAsync(
+                vm.Nome,
+                vm.CPF,
+                vm.PhoneNumber,
+                vm.Email,
+                vm.Password,
+                "Entregador",
+                lojaId,
+                vm,
+                cancellationToken);
+        }
+
+        // ==========================================
+        // CADASTRO INTERNO COMPARTILHADO
+        // ==========================================
+
+        private async Task<IdentityResult> CriarInternoAsync(
+            string nome,
+            string cpf,
+            string telefone,
+            string? email,
+            string senha,
+            string? perfil,
+            int? lojaId,
+            EntregadorCreateViewModel? dadosEntregador,
+            CancellationToken cancellationToken)
         {
             // ==========================================
             // NORMALIZAR OS DADOS
@@ -56,19 +113,64 @@ namespace WebApplicationPods.Services
 
             var erros = new List<IdentityError>();
 
+            var cadastroEntregador =
+                dadosEntregador != null;
+
             // ==========================================
             // VALIDAR PERFIL
             // ==========================================
 
-            // Entregadores serão tratados em um fluxo próprio,
-            // pois precisam estar vinculados a uma loja.
-
-            if (perfil is not ("Admin" or "Lojista" or "Cliente"))
+            if (string.IsNullOrWhiteSpace(perfil))
             {
                 return IdentityResult.Failed(
                     CriarErro(
                         "Role",
                         "Selecione um perfil válido."));
+            }
+
+            if (cadastroEntregador)
+            {
+                // Entregadores precisam possuir
+                // um vínculo obrigatório com uma loja.
+
+                if (perfil != "Entregador" ||
+                    !lojaId.HasValue ||
+                    lojaId.Value <= 0)
+                {
+                    return IdentityResult.Failed(
+                        CriarErro(
+                            "Role",
+                            "Cadastro de entregador inválido."));
+                }
+
+                // Validar informações específicas
+                // do cadastro de entregadores.
+
+                if (dadosEntregador!.Veiculo?.Length > 80 ||
+                    dadosEntregador.PlacaVeiculo?.Length > 20 ||
+                    dadosEntregador.Observacoes?.Length > 500)
+                {
+                    return IdentityResult.Failed(
+                        CriarErro(
+                            "Cadastro",
+                            "Os dados do entregador excedem " +
+                            "os limites permitidos."));
+                }
+            }
+            else
+            {
+                // Perfis permitidos no cadastro
+                // administrativo convencional.
+
+                if (perfil is not
+                    ("Admin" or "Lojista" or "Cliente") ||
+                    lojaId.HasValue)
+                {
+                    return IdentityResult.Failed(
+                        CriarErro(
+                            "Role",
+                            "Selecione um perfil válido."));
+                }
             }
 
             if (!await _roleManager.RoleExistsAsync(perfil))
@@ -134,26 +236,31 @@ namespace WebApplicationPods.Services
             // VALIDAR SENHA
             // ==========================================
 
+            var tamanhoMinimoSenha =
+                _userManager.Options.Password.RequiredLength;
+
             if (string.IsNullOrWhiteSpace(senha) ||
-                senha.Length <
-                    _userManager.Options.Password.RequiredLength ||
+                senha.Length < tamanhoMinimoSenha ||
                 senha.Length > 1024)
             {
                 erros.Add(
                     CriarErro(
                         "Password",
                         $"A senha deve possuir pelo menos " +
-                        $"{_userManager.Options.Password.RequiredLength} " +
-                        "caracteres e no máximo 1024."));
+                        $"{tamanhoMinimoSenha} caracteres " +
+                        "e no máximo 1024."));
             }
+
+            // Interromper caso existam dados inválidos.
 
             if (erros.Count > 0)
             {
-                return IdentityResult.Failed(erros.ToArray());
+                return IdentityResult.Failed(
+                    erros.ToArray());
             }
 
             // ==========================================
-            // VERIFICAR CREDENCIAIS DUPLICADAS
+            // VERIFICAR CPF DUPLICADO
             // ==========================================
 
             var cpfIndisponivel =
@@ -173,6 +280,10 @@ namespace WebApplicationPods.Services
                         "a outra credencial."));
             }
 
+            // ==========================================
+            // VERIFICAR TELEFONE DUPLICADO
+            // ==========================================
+
             var telefoneIndisponivel =
                 await _userManager.Users.AnyAsync(
                     u => u.PhoneNumber == telefone ||
@@ -190,6 +301,10 @@ namespace WebApplicationPods.Services
                         "a outra credencial."));
             }
 
+            // ==========================================
+            // VERIFICAR E-MAIL DUPLICADO
+            // ==========================================
+
             if (email != null)
             {
                 var emailNormalizado =
@@ -197,7 +312,8 @@ namespace WebApplicationPods.Services
 
                 var emailIndisponivel =
                     await _userManager.Users.AnyAsync(
-                        u => u.NormalizedEmail == emailNormalizado,
+                        u => u.NormalizedEmail ==
+                             emailNormalizado,
                         cancellationToken);
 
                 if (emailIndisponivel)
@@ -211,7 +327,8 @@ namespace WebApplicationPods.Services
 
             if (erros.Count > 0)
             {
-                return IdentityResult.Failed(erros.ToArray());
+                return IdentityResult.Failed(
+                    erros.ToArray());
             }
 
             // ==========================================
@@ -221,19 +338,28 @@ namespace WebApplicationPods.Services
             var usuario = new ApplicationUser
             {
                 UserName = cpf,
+
                 Nome = nome,
+
                 CPF = cpf,
+
                 PhoneNumber = telefone,
+
                 Email = email,
 
                 EmailConfirmed = false,
+
                 PhoneNumberConfirmed = false,
 
                 LockoutEnabled = true,
 
                 TwoFactorEnabled = false,
 
-                LojaId = null
+                // Entregadores recebem a loja autorizada.
+                // Demais usuários permanecem sem vínculo
+                // neste fluxo de cadastro.
+
+                LojaId = lojaId
             };
 
             // ==========================================
@@ -246,6 +372,31 @@ namespace WebApplicationPods.Services
 
             try
             {
+                // ==========================================
+                // VALIDAR LOJA DO ENTREGADOR
+                // ==========================================
+
+                if (cadastroEntregador)
+                {
+                    var lojaValida =
+                        await _db.Lojas.AnyAsync(
+                            x => x.Id == lojaId &&
+                                 x.Ativa,
+                            cancellationToken);
+
+                    if (!lojaValida)
+                    {
+                        return IdentityResult.Failed(
+                            CriarErro(
+                                "Loja",
+                                "Loja inexistente ou inativa."));
+                    }
+                }
+
+                // ==========================================
+                // CRIAR CONTA NO IDENTITY
+                // ==========================================
+
                 var resultadoCadastro =
                     await _userManager.CreateAsync(
                         usuario,
@@ -258,8 +409,9 @@ namespace WebApplicationPods.Services
                     return resultadoCadastro;
                 }
 
-                // A criação da conta e a atribuição
-                // do perfil precisam ocorrer juntas.
+                // ==========================================
+                // ATRIBUIR PERFIL AO USUÁRIO
+                // ==========================================
 
                 var resultadoPerfil =
                     await _userManager.AddToRoleAsync(
@@ -281,24 +433,74 @@ namespace WebApplicationPods.Services
                             "Nenhuma conta foi criada."));
                 }
 
+                // ==========================================
+                // REGISTRAR O ENTREGADOR NA LOJA
+                // ==========================================
+
+                if (dadosEntregador != null)
+                {
+                    var entregador = new EntregadorModel
+                    {
+                        LojaId = lojaId!.Value,
+
+                        UserId = usuario.Id,
+
+                        Nome = usuario.Nome,
+
+                        Telefone = telefone,
+
+                        Veiculo =
+                            dadosEntregador.Veiculo?.Trim(),
+
+                        PlacaVeiculo =
+                            dadosEntregador.PlacaVeiculo?.Trim(),
+
+                        Observacoes =
+                            dadosEntregador.Observacoes?.Trim(),
+
+                        Ativo = dadosEntregador.Ativo,
+
+                        DataCadastro = DateTime.Now
+                    };
+
+                    _db.Entregadores.Add(entregador);
+
+                    await _db.SaveChangesAsync(
+                        cancellationToken);
+                }
+
+                // ==========================================
+                // CONFIRMAR TODAS AS ALTERAÇÕES
+                // ==========================================
+
                 await transaction.CommitAsync(
                     cancellationToken);
 
                 _logger.LogInformation(
                     "Usuário criado com sucesso. " +
-                    "UserId: {UserId}, Perfil: {Perfil}",
+                    "UserId: {UserId}, " +
+                    "Perfil: {Perfil}, " +
+                    "LojaId: {LojaId}",
                     usuario.Id,
-                    perfil);
+                    perfil,
+                    lojaId);
 
                 return IdentityResult.Success;
             }
             catch (DbUpdateException ex)
             {
+                // Reverter todas as alterações caso
+                // alguma gravação no banco falhe.
+
                 await transaction.RollbackAsync();
 
                 _logger.LogWarning(
                     "Falha ao cadastrar usuário. " +
+                    "Perfil: {Perfil}, " +
+                    "LojaId: {LojaId}, " +
                     "Tipo: {ExceptionType}",
+                    perfil,
+                    lojaId,
                     ex.GetType().Name);
 
                 return IdentityResult.Failed(
@@ -310,7 +512,7 @@ namespace WebApplicationPods.Services
         }
 
         // ==========================================
-        // MÉTODOS AUXILIARES
+        // REMOVER CARACTERES NÃO NUMÉRICOS
         // ==========================================
 
         private static string ApenasDigitos(string? valor)
@@ -321,12 +523,17 @@ namespace WebApplicationPods.Services
                     .ToArray());
         }
 
+        // ==========================================
+        // NORMALIZAR TELEFONE
+        // ==========================================
+
         private static string NormalizarTelefone(
             string? telefone)
         {
             var digitos = ApenasDigitos(telefone);
 
             // Remove o DDI brasileiro quando informado.
+
             if ((digitos.Length is 12 or 13) &&
                 digitos.StartsWith(
                     "55",
@@ -337,6 +544,10 @@ namespace WebApplicationPods.Services
 
             return digitos;
         }
+
+        // ==========================================
+        // CRIAR ERRO PADRONIZADO
+        // ==========================================
 
         private static IdentityError CriarErro(
             string codigo,

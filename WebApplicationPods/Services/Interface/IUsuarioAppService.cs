@@ -1,4 +1,5 @@
 ﻿using Microsoft.AspNetCore.Identity;
+using WebApplicationPods.Models;
 
 namespace WebApplicationPods.Services.Interface
 {
@@ -11,6 +12,11 @@ namespace WebApplicationPods.Services.Interface
             string? email,
             string senha,
             string? perfil,
+            CancellationToken cancellationToken = default);
+
+        Task<IdentityResult> CriarEntregadorAsync(
+            int lojaId,
+            EntregadorCreateViewModel vm,
             CancellationToken cancellationToken = default);
     }
 }
