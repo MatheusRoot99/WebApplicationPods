@@ -3,13 +3,15 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using WebApplicationPods.Data;
 using WebApplicationPods.Enum;
 using WebApplicationPods.Hubs;
 using WebApplicationPods.Models;
 using WebApplicationPods.Payments;
-using WebApplicationPods.Payments.Options;
-using WebApplicationPods.Repository.Interface;
+using WebApplicationPods.Payments.Gateways;
 using WebApplicationPods.Services.Interface;
 
 namespace WebApplicationPods.Controllers
@@ -17,282 +19,651 @@ namespace WebApplicationPods.Controllers
     public class PagamentoController : Controller
     {
         private readonly IPaymentService _payments;
-        private readonly IPedidoRepository _pedidos;
-        private readonly ICarrinhoRepository _carrinho; // <<< limpar quando pago
         private readonly BancoContext _db;
         private readonly IConfiguration _cfg;
-        private readonly IPaymentCredentialsResolver _creds;
+        private readonly IWebHostEnvironment _env;
+
         private readonly UserManager<ApplicationUser> _userManager;
+        private readonly SignInManager<ApplicationUser> _signInManager;
+
         private readonly IEstoqueService _estoque;
         private readonly IHubContext<PedidosHub> _hub;
         private readonly IPedidoAppService _pedidoAppService;
 
+        private readonly ILogger<PagamentoController> _logger;
+
         public PagamentoController(
             IPaymentService payments,
-            IPedidoRepository pedidos,
-            ICarrinhoRepository carrinho,
             BancoContext db,
             IConfiguration cfg,
-            IPaymentCredentialsResolver creds,
+            IWebHostEnvironment env,
             UserManager<ApplicationUser> userManager,
+            SignInManager<ApplicationUser> signInManager,
             IEstoqueService estoque,
             IHubContext<PedidosHub> hub,
-            IPedidoAppService pedidoAppService) // <= novo
+            IPedidoAppService pedidoAppService,
+            ILogger<PagamentoController> logger)
         {
             _payments = payments;
-            _pedidos = pedidos;
-            _carrinho = carrinho;
             _db = db;
             _cfg = cfg;
-            _creds = creds;
+            _env = env;
+
             _userManager = userManager;
+            _signInManager = signInManager;
+
             _estoque = estoque;
-            _hub = hub; // <= novo
+            _hub = hub;
             _pedidoAppService = pedidoAppService;
+
+            _logger = logger;
         }
 
-        // ========= Helpers internos =========
+        // ==========================================
+        // CHECKOUT
+        // ==========================================
 
-        private static PaymentMethod MapMetodo(string metodo)
-        {
-            if (string.IsNullOrWhiteSpace(metodo)) return PaymentMethod.Cash;
-            var s = metodo.Trim().ToLowerInvariant();
-            return s switch
-            {
-                "dinheiro" => PaymentMethod.Cash,
-                "pix" => PaymentMethod.Pix,
-                "cartão de crédito" or "cartao de credito" => PaymentMethod.CardCredit,
-                "cartão de débito" or "cartao de debito" => PaymentMethod.CardDebit,
-                _ => PaymentMethod.Cash
-            };
-        }
-
-        private Task<bool> MarcarPedidoComoPago(int pedidoId) => _pedidoAppService.MarcarComoPagoAsync(
-        pedidoId,
-        origem: "PagamentoController");
-
-        private async Task EnsureBaixaEstoqueAsync(int pedidoId)
-        {
-            var existeNaoBaixado = await _db.Set<PedidoItemModel>()
-                .AnyAsync(i => i.PedidoId == pedidoId && !i.EstoqueBaixado);
-            if (existeNaoBaixado)
-                await _estoque.BaixarEstoquePedidoAsync(pedidoId);
-        }
-
-        // flag de limpeza por sessão/pedido (evita limpar duas vezes)
-        private void MarkCartCleared(int pedidoId) =>
-            HttpContext?.Session?.SetString($"CartClearedForOrder_{pedidoId}", "1");
-
-        private bool IsCartCleared(int pedidoId) =>
-            string.Equals(HttpContext?.Session?.GetString($"CartClearedForOrder_{pedidoId}"), "1", StringComparison.Ordinal);
-
-        private void ClearCartOnceForThisSession(int pedidoId)
-        {
-            if (!IsCartCleared(pedidoId))
-            {
-                _carrinho.LimparCarrinho();
-                MarkCartCleared(pedidoId);
-            }
-        }
-
-        // ========= Ações =========
-
-        /// <summary>Checkout: cria/recicla Payment e injeta PublicKey do MP para o Brick.</summary>
         [HttpGet]
         [AllowAnonymous]
-        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-        public async Task<IActionResult> Checkout(int pedidoId)
+        [ResponseCache(
+            NoStore = true,
+            Location = ResponseCacheLocation.None)]
+        public async Task<IActionResult> Checkout(
+            int pedidoId,
+            [FromServices] MercadoPagoGateway gateway)
         {
-            var pedido = _pedidos.ObterPorId(pedidoId);
-            if (pedido == null) return NotFound();
+            if (pedidoId <= 0)
+            {
+                return NotFound();
+            }
 
-            var metodo = MapMetodo(pedido.MetodoPagamento);
+            var cancellationToken =
+                HttpContext.RequestAborted;
 
-            // Pagamentos online por cartão temporariamente
-            // indisponíveis durante a revisão de segurança.
+            // ==========================================
+            // LOCALIZAR PEDIDO
+            // ==========================================
 
-            if (metodo is PaymentMethod.CardCredit
-                or PaymentMethod.CardDebit)
+            var pedido = await _db.Pedidos
+                .Include(p => p.Cliente)
+                .Include(p => p.PedidoItens)
+                    .ThenInclude(i => i.Produto)
+                .AsSplitQuery()
+                .FirstOrDefaultAsync(
+                    p => p.Id == pedidoId &&
+                         !p.IsDeleted,
+                    cancellationToken);
+
+            if (pedido == null ||
+                !PodeAcessarPagamento(pedido))
+            {
+                return NotFound();
+            }
+
+            // ==========================================
+            // VALIDAR MÉTODO DE PAGAMENTO
+            // ==========================================
+
+            var metodo =
+                MapMetodo(pedido.MetodoPagamento);
+
+            if (metodo != PaymentMethod.Pix)
             {
                 return StatusCode(
                     StatusCodes.Status503ServiceUnavailable,
-                    "O pagamento online por cartão " +
-                    "está temporariamente indisponível.");
+                    "Método de pagamento online indisponível.");
             }
 
-            var existing = await _db.Pagamentos
-                .Where(p => p.PedidoId == pedido.Id && p.Metodo == metodo)
-                .Where(p => p.Status != PaymentStatus.Paid &&
-                            p.Status != PaymentStatus.Canceled &&
-                            p.Status != PaymentStatus.Failed)
-                .OrderByDescending(p => p.Id)
-                .FirstOrDefaultAsync();
+            // ==========================================
+            // PERMITIR EXCLUSIVAMENTE TESTES
+            // ==========================================
 
-            var payment = existing ?? await _payments.StartPaymentAsync(pedido, metodo);
-
-            // Itens do resumo (carrega se não veio junto)
-            var itens = pedido.PedidoItens?.ToList();
-            if (itens == null || itens.Count == 0)
+            if (!PixSandboxHabilitado())
             {
-                itens = await _db.Set<PedidoItemModel>()
-                    .Where(i => i.PedidoId == pedido.Id)
-                    .Include(i => i.Produto)
-                    .ToListAsync();
+                return StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Pagamento online indisponível.");
             }
 
-            var itensResumo = itens.Select(i =>
-            {
-                var precoCheio = i.Produto?.Preco ?? i.PrecoUnitario;
-                var precoAplicado =
-                    (i.Produto?.EmPromocao == true &&
-                     i.Produto?.PrecoPromocional is decimal pp &&
-                     pp > 0 && pp < precoCheio)
-                    ? pp : i.PrecoUnitario;
+            // ==========================================
+            // VALIDAR STATUS DO PEDIDO
+            // ==========================================
 
-                return new
+            if (!StatusPermitePagamento(pedido.Status))
+            {
+                return Conflict(
+                    "Este pedido não está disponível " +
+                    "para pagamento.");
+            }
+
+            // ==========================================
+            // VALIDAR LOJA
+            // ==========================================
+
+            var lojaAtiva = await _db.Lojas
+                .AnyAsync(
+                    l => l.Id == pedido.LojaId &&
+                         l.Ativa,
+                    cancellationToken);
+
+            if (!lojaAtiva)
+            {
+                return Conflict(
+                    "A loja está indisponível.");
+            }
+
+            // ==========================================
+            // VALIDAR VALORES DO PEDIDO
+            // ==========================================
+
+            if (pedido.ValorTotal < 0 ||
+                pedido.TaxaEntrega < 0 ||
+                pedido.ValorTotal + pedido.TaxaEntrega <= 0 ||
+                pedido.PedidoItens.Count == 0)
+            {
+                return Conflict(
+                    "O pedido possui valores inválidos.");
+            }
+
+            // ==========================================
+            // LOCALIZAR PAGAMENTO EXISTENTE
+            // ==========================================
+
+            var registros = await _db.Pagamentos
+                .Where(p => p.PedidoId == pedido.Id)
+                .Take(2)
+                .ToListAsync(cancellationToken);
+
+            if (registros.Count > 1)
+            {
+                _logger.LogWarning(
+                    "Pedido possui múltiplos pagamentos. " +
+                    "PedidoId: {PedidoId}, LojaId: {LojaId}",
+                    pedido.Id,
+                    pedido.LojaId);
+
+                return Conflict(
+                    "O pedido possui pagamentos que " +
+                    "precisam de revisão.");
+            }
+
+            PaymentModel payment;
+
+            try
+            {
+                // ==========================================
+                // REUTILIZAR PAGAMENTO EXISTENTE
+                // ==========================================
+
+                if (registros.Count == 1)
                 {
-                    Nome = i.Produto?.Nome ?? $"Item #{i.ProdutoId}",
-                    Qtd = i.Quantidade,
-                    Preco = precoAplicado,
-                    PrecoCheio = precoCheio,
-                    Subtotal = precoAplicado * i.Quantidade,
-                    SubtotalCheio = precoCheio * i.Quantidade,
-                    Img = i.Produto?.ImagemUrl
-                };
-            }).ToList();
+                    payment = registros[0];
 
-            var subtotal = itensResumo.Sum(x => (decimal)x.Subtotal);
-            var subtotalCheio = itensResumo.Sum(x => (decimal)x.SubtotalCheio);
-            var desconto = Math.Max(0m, subtotalCheio - subtotal);
-            var frete = pedido.TaxaEntrega;
-            var total = pedido.ValorTotal > 0 ? pedido.ValorTotal : (subtotal + frete);
+                    if (payment.Metodo != PaymentMethod.Pix ||
+                        !string.Equals(
+                            payment.Provider,
+                            "MercadoPago",
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Conflict(
+                            "O pagamento registrado é incompatível.");
+                    }
+
+                    // Não criar outra cobrança caso exista
+                    // uma tentativa anterior inconclusiva.
+
+                    if (payment.Status != PaymentStatus.Pending ||
+                        string.IsNullOrWhiteSpace(
+                            payment.ProviderPaymentId))
+                    {
+                        return Conflict(
+                            "O pagamento precisa ser reconciliado.");
+                    }
+
+                    var conferencia =
+                        await gateway.ConferirPixAsync(
+                            payment,
+                            pedido,
+                            cancellationToken);
+
+                    if (!conferencia.DadosConferem)
+                    {
+                        _logger.LogWarning(
+                            "Divergência financeira identificada. " +
+                            "PedidoId: {PedidoId}, " +
+                            "PagamentoId: {PagamentoId}",
+                            pedido.Id,
+                            payment.Id);
+
+                        return Conflict(
+                            "O pagamento não corresponde ao pedido.");
+                    }
+
+                    // Nesta etapa, nenhuma aprovação financeira
+                    // será persistida automaticamente.
+
+                    if (conferencia.Aprovado)
+                    {
+                        return Conflict(
+                            "Pagamento identificado. " +
+                            "Aguardando conferência administrativa.");
+                    }
+
+                    if (conferencia.StatusProvedor is not
+                        ("pending" or "in_process"))
+                    {
+                        return Conflict(
+                            "O pagamento não está mais disponível. " +
+                            "Aguarde a conferência administrativa.");
+                    }
+                }
+                else
+                {
+                    // ==========================================
+                    // CRIAR PAGAMENTO
+                    // ==========================================
+
+                    payment =
+    await _payments.StartPaymentAsync(
+        pedido,
+        PaymentMethod.Pix);
+                }
+
+                // ==========================================
+                // CONFERIR PAGAMENTO LOCAL
+                // ==========================================
+
+                var valorEsperado =
+                    MercadoPagoGateway.ObterValorEsperado(pedido);
+
+                if (payment.PedidoId != pedido.Id ||
+                    payment.Metodo != PaymentMethod.Pix ||
+                    payment.Provider != "MercadoPago" ||
+                    payment.Amount != valorEsperado ||
+                    payment.Status != PaymentStatus.Pending ||
+                    string.IsNullOrWhiteSpace(
+                        payment.ProviderPaymentId) ||
+                    string.IsNullOrWhiteSpace(
+                        payment.PixQrData))
+                {
+                    return Conflict(
+                        "Não foi possível validar a cobrança.");
+                }
+            }
+            catch (Exception ex) when (
+                ex is HttpRequestException ||
+                ex is InvalidOperationException ||
+                ex is JsonException ||
+                ex is NotSupportedException ||
+                ex is DbUpdateException)
+            {
+                _logger.LogWarning(
+                    "Falha ao iniciar ou consultar pagamento. " +
+                    "PedidoId: {PedidoId}, " +
+                    "LojaId: {LojaId}, " +
+                    "Tipo: {ExceptionType}",
+                    pedido.Id,
+                    pedido.LojaId,
+                    ex.GetType().Name);
+
+                return StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Não foi possível iniciar ou " +
+                    "consultar o pagamento.");
+            }
+
+            // ==========================================
+            // PREPARAR RESUMO DO PEDIDO
+            // ==========================================
+
+            // Utilizar os valores registrados no pedido.
+            //
+            // Não recalcular com os preços atuais
+            // do catálogo de produtos.
+
+            var itensResumo = pedido.PedidoItens
+                .Select(i =>
+                {
+                    var precoAplicado =
+                        i.PrecoUnitario;
+
+                    var precoCheio =
+                        i.PrecoOriginal ?? i.PrecoUnitario;
+
+                    return new
+                    {
+                        Nome =
+                            i.Produto?.Nome ??
+                            $"Item #{i.ProdutoId}",
+
+                        Qtd =
+                            i.Quantidade,
+
+                        Preco =
+                            precoAplicado,
+
+                        PrecoCheio =
+                            precoCheio,
+
+                        Subtotal =
+                            precoAplicado * i.Quantidade,
+
+                        SubtotalCheio =
+                            precoCheio * i.Quantidade,
+
+                        Img =
+                            i.Produto?.ImagemUrl
+                    };
+                })
+                .ToList();
+
+            var subtotal =
+                itensResumo.Sum(x => x.Subtotal);
+
+            var subtotalCheio =
+                itensResumo.Sum(x => x.SubtotalCheio);
+
+            var desconto =
+                Math.Max(0m, subtotalCheio - subtotal);
+
+            var frete =
+                pedido.TaxaEntrega;
+
+            var total =
+                payment.Amount;
+
+            var totalItens = Math.Round(
+                subtotal + frete,
+                2,
+                MidpointRounding.AwayFromZero);
+
+            if (totalItens != total)
+            {
+                _logger.LogWarning(
+                    "Divergência entre os itens e o valor cobrado. " +
+                    "PedidoId: {PedidoId}",
+                    pedido.Id);
+
+                return Conflict(
+                    "Os valores do pedido precisam de revisão.");
+            }
 
             payment.Pedido = pedido;
-            ViewBag.Itens = itensResumo;
-            ViewBag.PedidoResumo = new { Numero = pedido.Id, Subtotal = subtotal, Frete = frete, Desconto = desconto, Total = total };
 
-            var mpCreds = await _creds.GetAsync<MercadoPagoOptions>(User, "MercadoPago");
-            ViewBag.MP_PublicKey = mpCreds?.PublicKey ?? _cfg["Payments:MercadoPago:PublicKey"];
+            ViewBag.Itens = itensResumo;
+
+            ViewBag.PedidoResumo = new
+            {
+                Numero = pedido.Id,
+
+                Subtotal = subtotal,
+
+                Frete = frete,
+
+                Desconto = desconto,
+
+                Total = total
+            };
+
+            // PIX não utiliza o Brick de cartões.
+            // Não carregar credenciais de outro usuário.
+
+            ViewBag.MP_PublicKey = string.Empty;
 
             return View(payment);
         }
 
-        /// <summary>Status do pagamento (polling). Se <c>Paid</c>, marca, baixa estoque e limpa carrinho da sessão.</summary>
+        // ==========================================
+        // CONSULTAR STATUS DO PAGAMENTO
+        // ==========================================
+
         [HttpGet]
         [AllowAnonymous]
-        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        [ResponseCache(
+            NoStore = true,
+            Location = ResponseCacheLocation.None)]
         public async Task<IActionResult> Status(int id)
         {
-            var p = await _db.Pagamentos
-                .Include(x => x.Pedido)
-                .FirstOrDefaultAsync(x => x.Id == id);
-            if (p == null) return NotFound();
-
-            // Impedir que pagamentos simulados antigos
-            // disparem novas baixas de estoque ou confirmações.
-
-            if (string.Equals(
-                    p.ProviderPaymentId,
-                    "mp_card_id_demo",
-                    StringComparison.OrdinalIgnoreCase))
+            if (id <= 0)
             {
-                return Conflict(new
-                {
-                    paid = false,
-
-                    status = "RequiresReview",
-
-                    message =
-                        "Pagamento antigo necessita de revisão."
-                });
+                return NotFound();
             }
 
-            bool IsTerminal(PaymentStatus s) =>
-                s == PaymentStatus.Paid || s == PaymentStatus.Failed || s == PaymentStatus.Canceled;
+            var pagamento = await _db.Pagamentos
+                .AsNoTracking()
+                .Include(p => p.Pedido)
+                .FirstOrDefaultAsync(
+                    p => p.Id == id,
+                    HttpContext.RequestAborted);
 
-            // Timeout de PIX
-            var timeoutMinutes = 15;
-            if (int.TryParse(_cfg["Payments:Pix:TimeoutMinutes"], out var cfgMin) && cfgMin > 0)
-                timeoutMinutes = cfgMin;
+            if (pagamento?.Pedido == null ||
+                !PodeAcessarPagamento(pagamento.Pedido))
+            {
+                return NotFound();
+            }
+
+            // ==========================================
+            // IDENTIFICAR PAGAMENTOS ANTIGOS
+            // ==========================================
+
+            var pagamentoSimulado =
+                string.Equals(
+                    pagamento.ProviderPaymentId,
+                    "mp_card_id_demo",
+                    StringComparison.OrdinalIgnoreCase) ||
+
+                string.Equals(
+                    pagamento.ClientSecretOrToken,
+                    "client_secret_demo",
+                    StringComparison.OrdinalIgnoreCase);
+
+            var status =
+                pagamentoSimulado ||
+                pagamento.Status == PaymentStatus.Paid
+
+                    ? "RequiresReview"
+
+                    : pagamento.Status.ToString();
+
+            // ==========================================
+            // EXPIRAÇÃO
+            // ==========================================
+
+            // Não inventar uma data de expiração.
+            //
+            // Não cancelar pagamentos localmente
+            // com base no relógio do navegador.
 
             DateTime? expiresAtUtc = null;
-            int remainingSeconds = 0;
 
-            if (p.Metodo == PaymentMethod.Pix && !IsTerminal(p.Status))
+            int? remainingSeconds = null;
+
+            if (pagamento.ExpiresAt.HasValue)
             {
-                expiresAtUtc = p.CreatedAt.AddMinutes(timeoutMinutes);
-                var now = DateTime.UtcNow;
+                expiresAtUtc = DateTime.SpecifyKind(
+                    pagamento.ExpiresAt.Value,
+                    DateTimeKind.Utc);
 
-                if (now >= expiresAtUtc.Value)
-                {
-                    p.Status = PaymentStatus.Canceled;
-                    p.CanceledAt = now;
-                    await _db.SaveChangesAsync();
-                    await _pedidoAppService.AtualizarStatusAsync(
-                        p.PedidoId,
-                        "Cancelado",
-                        observacao: "Pagamento PIX expirado automaticamente.",
-                        origem: "PagamentoController.Status");
-                }
-                else
-                {
-                    remainingSeconds = (int)Math.Max(0, (expiresAtUtc.Value - now).TotalSeconds);
-                }
+                remainingSeconds = (int)Math.Clamp(
+                    (expiresAtUtc.Value - DateTime.UtcNow)
+                        .TotalSeconds,
+                    0d,
+                    int.MaxValue);
             }
 
-            var isPaid = p.Status == PaymentStatus.Paid;
+            // ==========================================
+            // RETORNAR APENAS INFORMAÇÕES
+            // ==========================================
 
-            if (isPaid)
-            {
-                if (!string.Equals(p.Pedido?.Status, "Pago", StringComparison.OrdinalIgnoreCase))
-                    await MarcarPedidoComoPago(p.PedidoId);
-
-                await EnsureBaixaEstoqueAsync(p.PedidoId);
-
-                // <<< limpa carrinho desta sessão (uma única vez)
-                ClearCartOnceForThisSession(p.PedidoId);
-            }
+            // Neste commit, a aprovação automática
+            // permanece desabilitada.
+            //
+            // Este GET não altera:
+            //
+            // - Status do pagamento;
+            // - Status do pedido;
+            // - Estoque;
+            // - Carrinho;
+            // - Dados financeiros.
 
             return Json(new
             {
-                paid = isPaid,
-                status = p.Status.ToString(),
-                last4 = p.CardLast4,
-                brand = p.CardBrand,
-                paidAt = p.PaidAt,
-                pedidoId = p.PedidoId,
-                redirect = isPaid ? Url.Action("Confirmacao", "Carrinho", new { id = p.PedidoId }) : null,
-                expiresAt = expiresAtUtc?.ToString("o"),
+                paid = false,
+
+                status,
+
+                last4 = pagamento.CardLast4,
+
+                brand = pagamento.CardBrand,
+
+                paidAt = pagamento.PaidAt,
+
+                pedidoId = pagamento.PedidoId,
+
+                redirect = (string?)null,
+
+                expiresAt =
+                    expiresAtUtc?.ToString("o"),
+
                 remainingSeconds
             });
         }
 
+        // ==========================================
+        // CONFERÊNCIA ADMINISTRATIVA DO PIX
+        // ==========================================
 
-        private Task NotifyPaidAsync(PedidoModel pedido)
+        [HttpGet]
+        [Authorize(Roles = "Admin")]
+        [ResponseCache(
+            NoStore = true,
+            Location = ResponseCacheLocation.None)]
+        public async Task<IActionResult> ConferirPix(
+            int id,
+            [FromServices] MercadoPagoGateway gateway)
         {
-            var group = pedido.LojaId > 0
-                ? PedidosHub.LojaGroup(pedido.LojaId)
-                : PedidosHub.GlobalLojistasGroup;
-
-            return _hub.Clients.Group(group).SendAsync("NewOrder", new
+            if (id <= 0)
             {
-                id = pedido.Id,
-                cliente = pedido.Cliente?.Nome ?? $"Cliente #{pedido.ClienteId}",
-                valor = pedido.ValorTotal,
-                quando = pedido.DataPedido.ToString("o"),
-                metodo = pedido.MetodoPagamento,
-                status = "Pago",
-                retirada = pedido.RetiradaNoLocal
-            });
+                return NotFound();
+            }
+
+            // Exige uma sessão administrativa válida,
+            // com MFA e vínculo de administrador Master.
+
+            var administrador =
+                await ObterOperadorValidoAsync();
+
+            if (administrador == null ||
+                !await EhAdminMasterAsync(administrador))
+            {
+                return Forbid();
+            }
+
+            if (!PixSandboxHabilitado())
+            {
+                return StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Ambiente de teste indisponível.");
+            }
+
+            var pagamento = await _db.Pagamentos
+                .AsNoTracking()
+                .Include(p => p.Pedido)
+                .FirstOrDefaultAsync(
+                    p => p.Id == id,
+                    HttpContext.RequestAborted);
+
+            if (pagamento?.Pedido == null ||
+                pagamento.Pedido.IsDeleted)
+            {
+                return NotFound();
+            }
+
+            if (pagamento.Metodo != PaymentMethod.Pix ||
+                pagamento.Provider != "MercadoPago")
+            {
+                return Conflict(
+                    "Este pagamento não utiliza PIX do Mercado Pago.");
+            }
+
+            try
+            {
+                var resultado =
+                    await gateway.ConferirPixAsync(
+                        pagamento,
+                        pagamento.Pedido,
+                        HttpContext.RequestAborted);
+
+                _logger.LogInformation(
+                    "Conferência administrativa de PIX. " +
+                    "OperadorId: {OperadorId}, " +
+                    "PagamentoId: {PagamentoId}, " +
+                    "PedidoId: {PedidoId}, " +
+                    "DadosConferem: {DadosConferem}, " +
+                    "Aprovado: {Aprovado}",
+                    administrador.Id,
+                    pagamento.Id,
+                    pagamento.PedidoId,
+                    resultado.DadosConferem,
+                    resultado.Aprovado);
+
+                return Json(new
+                {
+                    pagamentoId =
+                        pagamento.Id,
+
+                    pedidoId =
+                        pagamento.PedidoId,
+
+                    lojaId =
+                        pagamento.Pedido.LojaId,
+
+                    valorEsperado =
+                        pagamento.Amount,
+
+                    dadosConferem =
+                        resultado.DadosConferem,
+
+                    aprovado =
+                        resultado.Aprovado,
+
+                    statusProvedor =
+                        resultado.StatusProvedor,
+
+                    mensagem =
+                        resultado.Mensagem
+                });
+            }
+            catch (Exception ex) when (
+                ex is HttpRequestException ||
+                ex is InvalidOperationException ||
+                ex is JsonException ||
+                ex is NotSupportedException)
+            {
+                _logger.LogWarning(
+                    "Falha na conferência administrativa. " +
+                    "PagamentoId: {PagamentoId}, " +
+                    "Tipo: {ExceptionType}",
+                    pagamento.Id,
+                    ex.GetType().Name);
+
+                return StatusCode(
+                    StatusCodes.Status503ServiceUnavailable,
+                    "Não foi possível conferir o pagamento.");
+            }
         }
 
+        // ==========================================
+        // CONFIRMAR CARTÃO
+        // ==========================================
 
-        /// <summary>Confirmação do cartão (payload do Brick). Marca pago, baixa estoque e limpa carrinho da sessão.</summary>
         [HttpPost]
         [AllowAnonymous]
         [ValidateAntiForgeryToken]
         public IActionResult ConfirmCard(int id)
         {
+            // Cartões online temporariamente desabilitados.
+
             return StatusCode(
                 StatusCodes.Status503ServiceUnavailable,
                 new
@@ -305,122 +676,542 @@ namespace WebApplicationPods.Controllers
                 });
         }
 
+        // ==========================================
+        // WEBHOOK
+        // ==========================================
 
-        /// <summary>Webhook do provedor (MP). Atualiza o pagamento no banco. Limpeza do carrinho acontece via Status/ConfirmCard/Confirmacao.</summary>
         [HttpPost]
         [AllowAnonymous]
-        public async Task<IActionResult> Webhook()
+        public IActionResult Webhook()
         {
-            await _payments.ApplyWebhookAsync(Request);
-            return Ok();
+            // Será reimplementado no Commit 004C.
+            //
+            // Não aceitar notificações sem verificar:
+            //
+            // - Assinatura;
+            // - Credencial da loja;
+            // - Identidade do pagamento;
+            // - Valor;
+            // - Moeda;
+            // - Referência externa;
+            // - Idempotência.
+
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable);
         }
 
-        /// <summary>Cancelar pagamento enquanto não pago.</summary>
+        // ==========================================
+        // CANCELAR PAGAMENTO ONLINE
+        // ==========================================
+
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> Cancelar(int id)
+        public IActionResult Cancelar(int id)
         {
-            var p = await _db.Pagamentos
-                .Include(x => x.Pedido)
-                .FirstOrDefaultAsync(x => x.Id == id);
+            // Cancelar somente no banco não cancela
+            // uma cobrança existente no Mercado Pago.
+            //
+            // A operação será revisada posteriormente.
 
-            if (p == null)
-                return Json(new { ok = false, message = "Pagamento não encontrado." });
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                new
+                {
+                    ok = false,
 
-            if (p.Status == PaymentStatus.Paid)
-                return Json(new { ok = false, message = "Pagamento já aprovado; não é possível cancelar." });
-
-            if (p.Status != PaymentStatus.Canceled)
-            {
-                p.Status = PaymentStatus.Canceled;
-                p.CanceledAt = DateTime.UtcNow;
-                await _db.SaveChangesAsync();
-
-                await _pedidoAppService.AtualizarStatusAsync(
-                    p.PedidoId,
-                    "Cancelado",
-                    observacao: "Pagamento cancelado pelo usuário.",
-                    origem: "PagamentoController.Cancelar");
-            }
-
-            return Json(new { ok = true, redirect = Url.Action("Index", "Carrinho") });
+                    message =
+                        "O cancelamento online está " +
+                        "temporariamente indisponível."
+                });
         }
 
-        /// <summary>Aprovação manual do lojista (Dinheiro/Débito na entrega).</summary>
+        // ==========================================
+        // APROVAR PAGAMENTO NA ENTREGA
+        // ==========================================
+
         [HttpPost]
         [Authorize(Roles = "Admin,Lojista")]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> AprovarPagamentoEntrega(int pedidoId)
+        public async Task<IActionResult>
+            AprovarPagamentoEntrega(int pedidoId)
         {
+            if (pedidoId <= 0)
+            {
+                return NotFound();
+            }
+
+            var cancellationToken =
+                HttpContext.RequestAborted;
+
+            // ==========================================
+            // VALIDAR OPERADOR
+            // ==========================================
+
+            var operador =
+                await ObterOperadorValidoAsync();
+
+            if (operador == null)
+            {
+                return Forbid();
+            }
+
+            // ==========================================
+            // LOCALIZAR PEDIDO
+            // ==========================================
+
             var pedido = await _db.Pedidos
                 .Include(p => p.Cliente)
-                .FirstOrDefaultAsync(p => p.Id == pedidoId);
-            if (pedido == null) return NotFound();
+                .FirstOrDefaultAsync(
+                    p => p.Id == pedidoId &&
+                         !p.IsDeleted,
+                    cancellationToken);
 
-            // evita online
-            if (!string.Equals(pedido.MetodoPagamento, "dinheiro", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(pedido.MetodoPagamento, "cartão de débito", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(pedido.MetodoPagamento, "cartao de debito", StringComparison.OrdinalIgnoreCase))
+            if (pedido == null)
             {
-                TempData["Erro"] = "Este pedido não é de pagamento na entrega.";
-                return RedirectToAction("DetalhesPedido", "Admin", new { id = pedidoId });
+                return NotFound();
             }
 
-            await _pedidoAppService.MarcarComoPagoAsync(pedidoId,origem: "PagamentoController"); // ou "Aprovado pelo Lojista" se preferir
-            await EnsureBaixaEstoqueAsync(pedidoId);
+            // ==========================================
+            // VALIDAR ACESSO À LOJA
+            // ==========================================
 
-            // 🔔 notifica lojistas
-            await NotifyPaidAsync(pedido);
+            if (!await PodeGerenciarPedidoAsync(
+                    operador,
+                    pedido))
+            {
+                return NotFound();
+            }
 
-            TempData["Sucesso"] = "Pedido aprovado e estoque atualizado.";
-            return RedirectToAction("Index", "PedidosAdmin", new { id = pedidoId });
+            var lojaAtiva = await _db.Lojas
+                .AnyAsync(
+                    l => l.Id == pedido.LojaId &&
+                         l.Ativa,
+                    cancellationToken);
+
+            if (!lojaAtiva)
+            {
+                return Conflict(
+                    "A loja está indisponível.");
+            }
+
+            // ==========================================
+            // VALIDAR MÉTODO DE PAGAMENTO
+            // ==========================================
+
+            var metodo =
+                MapMetodo(pedido.MetodoPagamento);
+
+            if (metodo is not
+                (PaymentMethod.Cash or PaymentMethod.CardDebit))
+            {
+                return Conflict(
+                    "Este pedido não utiliza pagamento na entrega.");
+            }
+
+            // ==========================================
+            // VALIDAR STATUS DO PEDIDO
+            // ==========================================
+
+            var aguardandoPagamento =
+                string.Equals(
+                    pedido.Status,
+                    "Aguardando Pagamento (Entrega)",
+                    StringComparison.OrdinalIgnoreCase) ||
+
+                string.Equals(
+                    pedido.Status,
+                    "Aguardando Confirmação (Dinheiro)",
+                    StringComparison.OrdinalIgnoreCase);
+
+            if (!aguardandoPagamento)
+            {
+                return Conflict(
+                    "O pedido não está aguardando " +
+                    "confirmação de pagamento na entrega.");
+            }
+
+            // ==========================================
+            // IMPEDIR APROVAÇÃO DE COBRANÇAS ONLINE
+            // ==========================================
+
+            var possuiPagamentoOnline =
+                await _db.Pagamentos.AnyAsync(
+                    p => p.PedidoId == pedido.Id &&
+                         (
+                             p.Metodo == PaymentMethod.Pix ||
+
+                             p.Metodo == PaymentMethod.CardCredit ||
+
+                             p.Provider != "None"
+                         ),
+                    cancellationToken);
+
+            if (possuiPagamentoOnline)
+            {
+                return Conflict(
+                    "Este pedido possui um registro financeiro " +
+                    "que precisa ser conferido.");
+            }
+
+            try
+            {
+                // ==========================================
+                // CONFIRMAR PAGAMENTO
+                // ==========================================
+
+                var aprovado =
+                    await _pedidoAppService.MarcarComoPagoAsync(
+                        pedido.Id,
+
+                        nomeResponsavel:
+                            operador.Nome,
+
+                        usuarioResponsavelId:
+                            operador.Id.ToString(),
+
+                        observacao:
+                            "Pagamento na entrega confirmado.",
+
+                        origem:
+                            "PagamentoController.AprovarPagamentoEntrega");
+
+                if (!aprovado)
+                {
+                    return Conflict(
+                        "Não foi possível confirmar o pagamento.");
+                }
+
+                // ==========================================
+                // BAIXAR ESTOQUE
+                // ==========================================
+
+                await EnsureBaixaEstoqueAsync(
+                    pedido.Id);
+
+                // ==========================================
+                // NOTIFICAR LOJA
+                // ==========================================
+
+                await NotifyPaidAsync(pedido);
+
+                _logger.LogInformation(
+                    "Pagamento na entrega confirmado. " +
+                    "OperadorId: {OperadorId}, " +
+                    "PedidoId: {PedidoId}, " +
+                    "LojaId: {LojaId}",
+                    operador.Id,
+                    pedido.Id,
+                    pedido.LojaId);
+
+                TempData["Sucesso"] =
+                    "Pedido aprovado e estoque atualizado.";
+
+                return RedirectToAction(
+                    "Index",
+                    "PedidosAdmin",
+                    new { id = pedido.Id });
+            }
+            catch (Exception ex) when (
+                ex is DbUpdateException ||
+                ex is InvalidOperationException)
+            {
+                _logger.LogError(
+                    "Falha durante a aprovação na entrega. " +
+                    "PedidoId: {PedidoId}, " +
+                    "LojaId: {LojaId}, " +
+                    "Tipo: {ExceptionType}",
+                    pedido.Id,
+                    pedido.LojaId,
+                    ex.GetType().Name);
+
+                return Conflict(
+                    "Não foi possível concluir a operação. " +
+                    "Confira o pagamento e o estoque antes " +
+                    "de realizar uma nova tentativa.");
+            }
         }
 
+        // ==========================================
+        // CONFIRMAR PIX MANUAL
+        // ==========================================
 
-        /// <summary>Confirma PIX manual (backoffice).</summary>
         [HttpPost]
         [Authorize(Roles = "Admin,Lojista")]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> ConfirmarPixManual(int pagamentoId)
+        public IActionResult ConfirmarPixManual(
+            int pagamentoId)
         {
-            var p = await _db.Pagamentos
-                .Include(x => x.Pedido).ThenInclude(pd => pd.Cliente)
-                .FirstOrDefaultAsync(x => x.Id == pagamentoId);
+            // O PIX online deverá ser confirmado
+            // exclusivamente através do provedor.
 
-            if (p == null)
-            {
-                TempData["Erro"] = "Pagamento não encontrado.";
-                return RedirectToAction("Index", "Admin");
-            }
-
-            if (p.Metodo != PaymentMethod.Pix || !string.Equals(p.Provider, "PixManual", StringComparison.OrdinalIgnoreCase))
-            {
-                TempData["Erro"] = "Este pagamento não é PIX manual.";
-                return RedirectToAction("DetalhesPedido", "Admin", new { id = p.PedidoId });
-            }
-
-            if (p.Status == PaymentStatus.Paid)
-            {
-                TempData["Sucesso"] = "Pagamento já está aprovado.";
-                return RedirectToAction("DetalhesPedido", "Admin", new { id = p.PedidoId });
-            }
-
-            p.Status = PaymentStatus.Paid;
-            p.PaidAt = DateTime.UtcNow;
-            await _db.SaveChangesAsync();
-
-            await _pedidoAppService.MarcarComoPagoAsync(
-                p.PedidoId,
-                origem: "PagamentoController.ConfirmarPixManual");
-
-            await EnsureBaixaEstoqueAsync(p.PedidoId);
-
-            if (p.Pedido != null)
-                await NotifyPaidAsync(p.Pedido);
-
-            TempData["Sucesso"] = "PIX confirmado e estoque atualizado.";
-            return RedirectToAction("DetalhesPedido", "Admin", new { id = p.PedidoId });
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                "PIX manual indisponível.");
         }
 
+        // ==========================================
+        // VALIDAR TITULARIDADE DO PAGAMENTO
+        // ==========================================
+
+        private bool PodeAcessarPagamento(
+            PedidoModel pedido)
+        {
+            if (pedido.IsDeleted ||
+                pedido.LojaId <= 0 ||
+                string.IsNullOrWhiteSpace(
+                    pedido.RastreioToken))
+            {
+                return false;
+            }
+
+            var token =
+                Request.Cookies["last_order_token"];
+
+            if (string.IsNullOrWhiteSpace(token) ||
+                token.Length > 64)
+            {
+                return false;
+            }
+
+            return CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(token),
+                Encoding.UTF8.GetBytes(
+                    pedido.RastreioToken));
+        }
+
+        // ==========================================
+        // VALIDAR OPERADOR AUTENTICADO
+        // ==========================================
+
+        private async Task<ApplicationUser?>
+            ObterOperadorValidoAsync()
+        {
+            if (User.Identity?.IsAuthenticated != true)
+            {
+                return null;
+            }
+
+            var usuario =
+                await _signInManager
+                    .ValidateSecurityStampAsync(User);
+
+            if (usuario == null)
+            {
+                return null;
+            }
+
+            if (await _userManager.IsLockedOutAsync(usuario))
+            {
+                return null;
+            }
+
+            if (!await _signInManager.CanSignInAsync(usuario))
+            {
+                return null;
+            }
+
+            return usuario;
+        }
+
+        // ==========================================
+        // VALIDAR ADMINISTRADOR MASTER
+        // ==========================================
+
+        private async Task<bool> EhAdminMasterAsync(
+            ApplicationUser usuario)
+        {
+            if (usuario.LojaId.HasValue)
+            {
+                return false;
+            }
+
+            if (!User.IsInRole("Admin"))
+            {
+                return false;
+            }
+
+            if (!User.HasClaim("amr", "mfa"))
+            {
+                return false;
+            }
+
+            if (!await _userManager
+                    .GetTwoFactorEnabledAsync(usuario))
+            {
+                return false;
+            }
+
+            return await _userManager.IsInRoleAsync(
+                usuario,
+                "Admin");
+        }
+
+        // ==========================================
+        // VALIDAR AUTORIZAÇÃO SOBRE PEDIDO
+        // ==========================================
+
+        private async Task<bool> PodeGerenciarPedidoAsync(
+            ApplicationUser operador,
+            PedidoModel pedido)
+        {
+            if (pedido.IsDeleted ||
+                pedido.LojaId <= 0)
+            {
+                return false;
+            }
+
+            if (User.IsInRole("Admin"))
+            {
+                return await EhAdminMasterAsync(
+                    operador);
+            }
+
+            if (!User.IsInRole("Lojista"))
+            {
+                return false;
+            }
+
+            if (!await _userManager.IsInRoleAsync(
+                    operador,
+                    "Lojista"))
+            {
+                return false;
+            }
+
+            // Nunca utilizar somente a loja da sessão.
+            //
+            // O vínculo persistido no banco
+            // determina a autorização.
+
+            return operador.LojaId == pedido.LojaId;
+        }
+
+        // ==========================================
+        // BAIXAR ESTOQUE
+        // ==========================================
+
+        private async Task EnsureBaixaEstoqueAsync(
+            int pedidoId)
+        {
+            var existeNaoBaixado =
+                await _db.Set<PedidoItemModel>()
+                    .AnyAsync(
+                        i => i.PedidoId == pedidoId &&
+                             !i.EstoqueBaixado);
+
+            if (existeNaoBaixado)
+            {
+                await _estoque
+                    .BaixarEstoquePedidoAsync(pedidoId);
+            }
+        }
+
+        // ==========================================
+        // NOTIFICAR PAGAMENTO
+        // ==========================================
+
+        private Task NotifyPaidAsync(
+            PedidoModel pedido)
+        {
+            if (pedido.LojaId <= 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            // Não enviar notificações financeiras
+            // ao grupo global de lojistas.
+
+            var group =
+                PedidosHub.LojaGroup(pedido.LojaId);
+
+            return _hub.Clients.Group(group)
+                .SendAsync("NewOrder", new
+                {
+                    id = pedido.Id,
+
+                    cliente =
+                        pedido.Cliente?.Nome ??
+                        $"Cliente #{pedido.ClienteId}",
+
+                    valor =
+                        pedido.ValorTotal +
+                        pedido.TaxaEntrega,
+
+                    quando =
+                        pedido.DataPedido.ToString("o"),
+
+                    metodo =
+                        pedido.MetodoPagamento,
+
+                    status =
+                        "Pago",
+
+                    retirada =
+                        pedido.RetiradaNoLocal
+                });
+        }
+
+        // ==========================================
+        // VERIFICAR AMBIENTE DE TESTES
+        // ==========================================
+
+        private bool PixSandboxHabilitado()
+        {
+            return _env.IsDevelopment() &&
+                   _cfg.GetValue<bool>(
+                       "Payments:EnablePixSandbox");
+        }
+
+        // ==========================================
+        // VALIDAR STATUS PARA PAGAMENTO ONLINE
+        // ==========================================
+
+        private static bool StatusPermitePagamento(
+            string? status)
+        {
+            return string.Equals(
+                       status,
+                       "Pendente",
+                       StringComparison.OrdinalIgnoreCase) ||
+
+                   string.Equals(
+                       status,
+                       "Aguardando Pagamento",
+                       StringComparison.OrdinalIgnoreCase);
+        }
+
+        // ==========================================
+        // MAPEAR MÉTODO DE PAGAMENTO
+        // ==========================================
+
+        private static PaymentMethod? MapMetodo(
+            string? metodo)
+        {
+            if (string.IsNullOrWhiteSpace(metodo))
+            {
+                return null;
+            }
+
+            return metodo.Trim().ToLowerInvariant() switch
+            {
+                "dinheiro" =>
+                    PaymentMethod.Cash,
+
+                "pix" =>
+                    PaymentMethod.Pix,
+
+                "cartão de crédito" or
+                "cartao de credito" =>
+                    PaymentMethod.CardCredit,
+
+                "cartão de débito" or
+                "cartao de debito" or
+                "débito na entrega" or
+                "debito na entrega" =>
+                    PaymentMethod.CardDebit,
+
+                _ => null
+            };
+        }
     }
 }

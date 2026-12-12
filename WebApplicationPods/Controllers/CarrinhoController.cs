@@ -99,7 +99,7 @@ namespace WebApplicationPods.Controllers
             var opts = new CookieOptions
             {
                 Expires = DateTimeOffset.UtcNow.AddDays(30),
-                HttpOnly = false,
+                HttpOnly = true,
                 Secure = Request.IsHttps,
                 SameSite = SameSiteMode.Lax,
                 IsEssential = true
@@ -607,6 +607,30 @@ namespace WebApplicationPods.Controllers
             }
 
             var metodo = MapearMetodoPagamento(model.MetodoPagamento);
+
+            if (metodo == PaymentMethod.Pix)
+            {
+                var configuracao = HttpContext.RequestServices
+                    .GetRequiredService<IConfiguration>();
+
+                if (!_env.IsDevelopment() ||
+                    !configuracao.GetValue<bool>(
+                        "Payments:EnablePixSandbox"))
+                {
+                    TempData["Erro"] =
+                        "O PIX online está temporariamente indisponível.";
+
+                    return RedirectToAction(nameof(Resumo));
+                }
+
+                if (TryGetLojaId().GetValueOrDefault() <= 0)
+                {
+                    TempData["Erro"] =
+                        "Selecione uma loja válida para pagamento.";
+
+                    return RedirectToAction(nameof(Resumo));
+                }
+            }
 
             if (metodo == null)
             {

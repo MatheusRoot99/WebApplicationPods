@@ -1,17 +1,14 @@
-﻿using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.SignalR;
+﻿using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
-using System;
 using System.Globalization;
-using System.Linq;
 using System.Reflection;
-using System.Threading.Tasks;
 using WebApplicationPods.Data;
 using WebApplicationPods.Enum;
 using WebApplicationPods.Hubs;
 using WebApplicationPods.Models;
 using WebApplicationPods.Repository.Interface;
 using WebApplicationPods.Services.Interface;
+using WebApplicationPods.Payments.Gateways;
 
 namespace WebApplicationPods.Payments
 {
@@ -55,31 +52,11 @@ namespace WebApplicationPods.Payments
 
 
         // ===== Cálculo do total (itens + frete − descontos) =====
-        private static decimal TotalParaCobranca(PedidoModel p)
+        private static decimal TotalParaCobranca(PedidoModel pedido)
         {
-            var subtotal = p.ValorTotal;
-
-            // tenta encontrar campos comuns de frete/desconto por nome
-            decimal frete = TryGetDecimalProp(p, "TaxaEntrega")
-                          + TryGetDecimalProp(p, "ValorEntrega")
-                          + TryGetDecimalProp(p, "Frete");
-
-            decimal desconto = TryGetDecimalProp(p, "Desconto")
-                             + TryGetDecimalProp(p, "ValorDesconto");
-
-            var total = subtotal + frete - desconto;
-            return total < 0 ? 0 : total;
+            return MercadoPagoGateway.ObterValorEsperado(pedido);
         }
 
-        private static decimal TryGetDecimalProp(object obj, string propName)
-        {
-            var pi = obj.GetType().GetProperty(propName, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-            if (pi == null) return 0m;
-            var raw = pi.GetValue(obj);
-            if (raw == null) return 0m;
-            try { return Convert.ToDecimal(raw, CultureInfo.InvariantCulture); }
-            catch { return 0m; }
-        }
 
         // ===== Fluxo principal =====
         public async Task<PaymentModel> StartPaymentAsync(
@@ -87,10 +64,6 @@ namespace WebApplicationPods.Payments
     PaymentMethod metodo)
         {
             ArgumentNullException.ThrowIfNull(pedido);
-
-            // ==========================================
-            // VALIDAR PEDIDO
-            // ==========================================
 
             if (pedido.Id <= 0 ||
                 pedido.LojaId <= 0 ||
@@ -100,55 +73,34 @@ namespace WebApplicationPods.Payments
                     "Pedido inválido para pagamento.");
             }
 
-            // ==========================================
-            // BLOQUEAR CARTÕES ONLINE
-            // ==========================================
-
-            if (metodo is PaymentMethod.CardCredit
-                or PaymentMethod.CardDebit)
+            if (metodo is not
+                (PaymentMethod.Pix or PaymentMethod.Cash))
             {
                 throw new NotSupportedException(
-                    "O pagamento online por cartão " +
-                    "está temporariamente indisponível.");
+                    "Método de pagamento online indisponível.");
             }
 
-            if (metodo is not
-                (PaymentMethod.Cash or PaymentMethod.Pix))
-            {
-                throw new InvalidOperationException(
-                    "Método de pagamento inválido.");
-            }
-
-            // ==========================================
-            // CALCULAR VALOR
-            // ==========================================
-
-            var amount = Math.Round(
-                TotalParaCobranca(pedido),
-                2,
-                MidpointRounding.AwayFromZero);
+            var amount = TotalParaCobranca(pedido);
 
             if (amount <= 0)
             {
                 throw new InvalidOperationException(
-                    "O valor do pagamento deve ser maior que zero.");
+                    "Valor de pagamento inválido.");
             }
 
-            // ==========================================
-            // DEFINIR PROVEDOR
-            // ==========================================
+            var provider = metodo == PaymentMethod.Pix
+                ? "MercadoPago"
+                : "None";
 
-            var provider = metodo == PaymentMethod.Cash
-                ? "None"
-                : await ResolvePixProviderAsync();
+            var existente = await _db.Pagamentos
+                .AsNoTracking()
+                .AnyAsync(p => p.PedidoId == pedido.Id);
 
-            var gateway = provider == "None"
-                ? null
-                : _gatewayFactory(provider);
-
-            // ==========================================
-            // REGISTRAR PAGAMENTO
-            // ==========================================
+            if (existente)
+            {
+                throw new InvalidOperationException(
+                    "O pedido já possui um registro de pagamento.");
+            }
 
             var payment = new PaymentModel
             {
@@ -164,39 +116,24 @@ namespace WebApplicationPods.Payments
                     ? PaymentStatus.Pending
                     : PaymentStatus.Created,
 
-                CardBrand = null,
-
-                CardLast4 = null,
-
                 ProviderPaymentId = string.Empty,
 
-                ProviderOrderId = string.Empty
+                ProviderOrderId = string.Empty,
+
+                CreatedAt = DateTime.UtcNow
             };
 
             _db.Pagamentos.Add(payment);
 
             await _db.SaveChangesAsync();
 
-            // ==========================================
-            // INICIAR PIX
-            // ==========================================
-
-            if (metodo == PaymentMethod.Pix &&
-                gateway != null)
+            if (metodo == PaymentMethod.Pix)
             {
-                var resultado =
-                    await gateway.CreatePixAsync(
-                        pedido,
-                        amount);
+                var gateway = _gatewayFactory("MercadoPago");
 
-                if (string.IsNullOrWhiteSpace(
-                        resultado.ProviderPaymentId) ||
-                    string.IsNullOrWhiteSpace(
-                        resultado.QrData))
-                {
-                    throw new InvalidOperationException(
-                        "O provedor não retornou um PIX válido.");
-                }
+                var resultado = await gateway.CreatePixAsync(
+                    pedido,
+                    amount);
 
                 payment.ProviderPaymentId =
                     resultado.ProviderPaymentId;
@@ -210,25 +147,19 @@ namespace WebApplicationPods.Payments
                 payment.Status =
                     PaymentStatus.Pending;
             }
-            else if (metodo == PaymentMethod.Cash)
+            else
             {
-                // ======================================
-                // PAGAMENTO EM DINHEIRO
-                // ======================================
-
                 await _pedidoAppService.AtualizarStatusAsync(
                     pedido.Id,
                     "Aguardando Confirmação (Dinheiro)",
                     origem: "PaymentService.StartPayment");
-
-                payment.Status =
-                    PaymentStatus.Pending;
             }
 
             await _db.SaveChangesAsync();
 
             return payment;
         }
+
 
 
         public Task<bool> ConfirmCardAsync(int paymentId, string clientPayloadJson)
@@ -241,40 +172,12 @@ namespace WebApplicationPods.Payments
             return Task.FromResult(false);
         }
 
-        public async Task ApplyWebhookAsync(HttpRequest request)
+        public Task ApplyWebhookAsync(HttpRequest request)
         {
-            var mp = _gatewayFactory("MercadoPago");
-            var parsed = await mp.HandleWebhookAsync(request);
-            await ApplyWebhookParsedAsync(parsed);
-        }
-
-        private async Task ApplyWebhookParsedAsync((string providerPaymentId, PaymentStatus newStatus, decimal? paidAmount, string extra) parsed)
-        {
-            if (string.IsNullOrWhiteSpace(parsed.providerPaymentId)) return;
-
-            var payment = await _db.Set<PaymentModel>()
-                .FirstOrDefaultAsync(p => p.ProviderPaymentId == parsed.providerPaymentId);
-            if (payment == null) return;
-
-            if (payment.Status == PaymentStatus.Paid && parsed.newStatus != PaymentStatus.Paid)
-                return;
-
-            payment.Status = parsed.newStatus;
-            if (parsed.newStatus == PaymentStatus.Paid)
-                payment.PaidAt = DateTime.UtcNow;
-
-            await _db.SaveChangesAsync();
-
-            var statusTexto =
-                parsed.newStatus == PaymentStatus.Paid ? "Pago" :
-                parsed.newStatus == PaymentStatus.Failed ? "Pagamento Falhou" :
-                parsed.newStatus == PaymentStatus.Canceled ? "Cancelado" :
-                                                             "Pendente";
-
-            await _pedidoAppService.AtualizarStatusAsync(
-                     payment.PedidoId,
-                     statusTexto,
-                     origem: "PaymentService.Webhook");
+            return Task.FromException(
+                new NotSupportedException(
+                    "Webhook aguardando validação de assinatura " +
+                    "e processamento transacional."));
         }
     }
 }

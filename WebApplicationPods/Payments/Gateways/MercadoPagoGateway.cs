@@ -1,149 +1,425 @@
-﻿using System.Net.Http;
+﻿using System.ComponentModel.DataAnnotations;
+using System.Globalization;
 using System.Net.Http.Headers;
-using System.Text;
+using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.Configuration;
+using Microsoft.EntityFrameworkCore;
+using WebApplicationPods.Data;
 using WebApplicationPods.Enum;
 using WebApplicationPods.Models;
 using WebApplicationPods.Payments.Options;
+using WebApplicationPods.Utils;
 
 namespace WebApplicationPods.Payments.Gateways
 {
     public class MercadoPagoGateway : IPaymentGateway
     {
         private readonly HttpClient _http;
-        private readonly IPaymentCredentialsResolver _resolver;
-        private readonly IHttpContextAccessor _httpCtx;
+        private readonly BancoContext _db;
+        private readonly IWebHostEnvironment _env;
         private readonly IConfiguration _cfg;
 
         public string Provider => "MercadoPago";
 
         public MercadoPagoGateway(
             HttpClient http,
-            IPaymentCredentialsResolver resolver,
-            IHttpContextAccessor httpCtx,
+            BancoContext db,
+            IWebHostEnvironment env,
             IConfiguration cfg)
         {
             _http = http;
-            _resolver = resolver;
-            _httpCtx = httpCtx;
+            _db = db;
+            _env = env;
             _cfg = cfg;
-
-            if (_http.BaseAddress == null)
-                _http.BaseAddress = new Uri("https://api.mercadopago.com/");
         }
 
-        private async Task<string> ResolveAccessTokenAsync()
+        // ==========================================
+        // CREDENCIAIS DA LOJA
+        // ==========================================
+
+        private async Task<MercadoPagoOptions>
+            ObterCredenciaisAsync(
+                int lojaId,
+                CancellationToken cancellationToken = default)
         {
-            var user = _httpCtx.HttpContext?.User;
-
-            var creds = await _resolver.GetAsync<MercadoPagoOptions>(user!, "MercadoPago");
-            var token = creds?.AccessToken;
-
-            token ??= _cfg["Payments:MercadoPago:AccessToken"];
-
-            if (string.IsNullOrWhiteSpace(token))
-                throw new InvalidOperationException("Mercado Pago AccessToken não configurado (vazio).");
-
-            if (token.StartsWith("TEST-", StringComparison.OrdinalIgnoreCase) ||
-                token.StartsWith("APP_USR-", StringComparison.OrdinalIgnoreCase))
+            if (!_env.IsDevelopment() ||
+                !_cfg.GetValue<bool>("Payments:EnablePixSandbox"))
             {
-                return token;
+                throw new InvalidOperationException(
+                    "Pagamento online indisponível.");
             }
 
-            throw new InvalidOperationException(
-                "AccessToken do Mercado Pago parece inválido. " +
-                "Ele deve começar com 'TEST-' (sandbox) ou 'APP_USR-' (produção).");
+            if (lojaId <= 0)
+            {
+                throw new InvalidOperationException(
+                    "Loja do pagamento não identificada.");
+            }
+
+            var loja = await _db.Lojas
+                .AsNoTracking()
+                .SingleOrDefaultAsync(
+                    x => x.Id == lojaId && x.Ativa,
+                    cancellationToken);
+
+            if (loja?.DonoUserId == null)
+            {
+                throw new InvalidOperationException(
+                    "A loja não possui responsável financeiro.");
+            }
+
+            var donoValido = await _db.Users.AnyAsync(
+                u => u.Id == loja.DonoUserId.Value &&
+                     u.LojaId == lojaId,
+                cancellationToken);
+
+            if (!donoValido)
+            {
+                throw new InvalidOperationException(
+                    "Vínculo financeiro da loja inválido.");
+            }
+
+            var configuracao =
+                await _db.MerchantPaymentConfigs
+                    .AsNoTracking()
+                    .SingleOrDefaultAsync(
+                        x => x.UserId == loja.DonoUserId.Value &&
+                             x.Provider == "MercadoPago",
+                        cancellationToken);
+
+            if (configuracao == null ||
+                string.IsNullOrWhiteSpace(configuracao.ConfigJson))
+            {
+                throw new InvalidOperationException(
+                    "Mercado Pago não configurado para esta loja.");
+            }
+
+            var credenciais =
+                JsonSerializer.Deserialize<MercadoPagoOptions>(
+                    configuracao.ConfigJson);
+
+            // Proteção temporária:
+            // permite exclusivamente credenciais TEST.
+
+            if (credenciais == null ||
+                string.IsNullOrWhiteSpace(credenciais.AccessToken) ||
+                !credenciais.AccessToken.StartsWith(
+                    "TEST-",
+                    StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Configure uma credencial de teste do Mercado Pago.");
+            }
+
+            return credenciais;
         }
 
-        // =================== PIX ===================
-        public async Task<PixInitResult> CreatePixAsync(PedidoModel pedido, decimal amount)
+        // ==========================================
+        // REFERÊNCIA EXTERNA DO PEDIDO
+        // ==========================================
+
+        private static string ObterReferencia(PedidoModel pedido)
         {
-            if (amount <= 0) throw new ArgumentOutOfRangeException(nameof(amount));
-
-            var token = await ResolveAccessTokenAsync();
-
-            // Dados do pagador – use os dados reais do seu cliente; em sandbox, use e-mail de usuário de teste
-            var payer = new
+            if (pedido.Id <= 0 ||
+                pedido.LojaId <= 0 ||
+                !Guid.TryParse(
+                    pedido.CodigoTransacao,
+                    out var transacao))
             {
-                email = string.IsNullOrWhiteSpace(pedido?.Cliente?.Email)
-                    ? "test_user_123456@testuser.com"
-                    : pedido.Cliente.Email,
-                first_name = (pedido?.Cliente?.Nome ?? "Test").Split(' ').FirstOrDefault() ?? "Test",
-                last_name = (pedido?.Cliente?.Nome ?? "User").Split(' ').Skip(1).DefaultIfEmpty("User").First(),
-                identification = new
-                {
-                    type = "CPF",
-                    number = string.IsNullOrWhiteSpace(pedido?.Cliente?.Cpf) ? "19119119100" : pedido.Cliente.Cpf
-                }
-            };
+                throw new InvalidOperationException(
+                    "Referência do pedido inválida.");
+            }
+
+            return FormattableString.Invariant(
+                $"pods-{pedido.LojaId}-{pedido.Id}-{transacao:N}");
+        }
+
+        // ==========================================
+        // VALOR ESPERADO
+        // ==========================================
+
+        public static decimal ObterValorEsperado(
+            PedidoModel pedido)
+        {
+            if (pedido.ValorTotal < 0 ||
+                pedido.TaxaEntrega < 0)
+            {
+                throw new InvalidOperationException(
+                    "Valor do pedido inválido.");
+            }
+
+            return Math.Round(
+                pedido.ValorTotal + pedido.TaxaEntrega,
+                2,
+                MidpointRounding.AwayFromZero);
+        }
+
+        // ==========================================
+        // CRIAR PIX
+        // ==========================================
+
+        public async Task<PixInitResult> CreatePixAsync(
+            PedidoModel pedido,
+            decimal amount)
+        {
+            if (pedido.IsDeleted ||
+                amount <= 0 ||
+                amount != ObterValorEsperado(pedido))
+            {
+                throw new InvalidOperationException(
+                    "Valor de cobrança inválido.");
+            }
+
+            if (!string.Equals(
+                    pedido.MetodoPagamento,
+                    "Pix",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    "O pedido não utiliza pagamento PIX.");
+            }
+
+            var credenciais =
+                await ObterCredenciaisAsync(pedido.LojaId);
+
+            var cliente = pedido.Cliente;
+
+            // Não utilizar CPF ou e-mail fictícios
+            // como fallback automático.
+
+            if (cliente == null ||
+                string.IsNullOrWhiteSpace(cliente.Email) ||
+                !new EmailAddressAttribute()
+                    .IsValid(cliente.Email) ||
+                !CpfValidator.EhCpfValido(cliente.Cpf))
+            {
+                throw new InvalidOperationException(
+                    "Confira o CPF e o e-mail do cliente.");
+            }
+
+            var referencia = ObterReferencia(pedido);
+
+            // Chave estável para a mesma tentativa de cobrança.
+            // Não gerar um Guid diferente a cada requisição.
+
+            var idempotencyKey =
+                Guid.Parse(pedido.CodigoTransacao).ToString("N");
 
             var body = new
             {
-                transaction_amount = Math.Round(amount, 2, MidpointRounding.AwayFromZero),
-                description = $"Pedido #{pedido?.Id}",
+                transaction_amount = amount,
+
+                description = $"Pedido #{pedido.Id}",
+
                 payment_method_id = "pix",
-                payer,
-                //external_reference = pedido?.Id?.ToString(),
-                // configure seu webhook público (ngrok, Railway, domínio, etc.)
-                // sem webhook você ainda consegue gerar o QR, mas não recebe update automático
-                notification_url = "https://seu-dominio.com/webhooks/mercadopago"
-                // binary_mode = true, // opcional (aprova apenas se for aprovado)
+
+                external_reference = referencia,
+
+                payer = new
+                {
+                    email = cliente.Email,
+
+                    identification = new
+                    {
+                        type = "CPF",
+                        number = cliente.Cpf
+                    }
+                }
             };
 
-            // garanta que a URL é absoluta para evitar BaseAddress incorreta
-            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.mercadopago.com/v1/payments");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            req.Headers.TryAddWithoutValidation("X-Idempotency-Key", Guid.NewGuid().ToString("N"));
-            req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            using var request = new HttpRequestMessage(
+                HttpMethod.Post,
+                "https://api.mercadopago.com/v1/payments");
 
-            var resp = await _http.SendAsync(req);
-            var txt = await resp.Content.ReadAsStringAsync();
+            request.Headers.Authorization =
+                new AuthenticationHeaderValue(
+                    "Bearer",
+                    credenciais.AccessToken);
 
-            if (!resp.IsSuccessStatusCode)
-                throw new InvalidOperationException(
-                    $"Mercado Pago /v1/payments falhou: {(int)resp.StatusCode} {resp.ReasonPhrase}. Body: {txt}");
+            request.Headers.Add(
+                "X-Idempotency-Key",
+                idempotencyKey);
 
-            using var doc = JsonDocument.Parse(txt);
-            var root = doc.RootElement;
+            request.Content = JsonContent.Create(body);
 
-            var id = root.TryGetProperty("id", out var idEl)
-                ? (idEl.ValueKind == JsonValueKind.Number ? idEl.GetInt64().ToString() : idEl.GetString() ?? "")
-                : "";
+            using var response =
+                await _http.SendAsync(request);
 
-            string qr = "";
-            string? qrBase64 = null;
-
-            if (root.TryGetProperty("point_of_interaction", out var poi) &&
-                poi.ValueKind == JsonValueKind.Object &&
-                poi.TryGetProperty("transaction_data", out var td) &&
-                td.ValueKind == JsonValueKind.Object)
+            if (!response.IsSuccessStatusCode)
             {
-                if (td.TryGetProperty("qr_code", out var qrEl) && qrEl.ValueKind == JsonValueKind.String)
-                    qr = qrEl.GetString() ?? "";
-
-                if (td.TryGetProperty("qr_code_base64", out var b64El) && b64El.ValueKind == JsonValueKind.String)
-                    qrBase64 = b64El.GetString();
+                throw new InvalidOperationException(
+                    $"Mercado Pago recusou a criação do PIX. " +
+                    $"HTTP {(int)response.StatusCode}.");
             }
 
-            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(qr))
-                throw new InvalidOperationException("Não foi possível obter os dados do QR do PIX.");
+            using var stream =
+                await response.Content.ReadAsStreamAsync();
+
+            using var document =
+                await JsonDocument.ParseAsync(stream);
+
+            var root = document.RootElement;
+
+            var providerId = LerTexto(root, "id");
+
+            if (!IdPagamentoValido(providerId) ||
+                LerTexto(root, "external_reference") != referencia ||
+                LerTexto(root, "payment_method_id") != "pix" ||
+                LerTexto(root, "currency_id") != "BRL" ||
+                LerDecimal(root, "transaction_amount") != amount ||
+                !PagamentoDeTeste(root))
+            {
+                throw new InvalidOperationException(
+                    "O retorno da cobrança não corresponde ao pedido.");
+            }
+
+            if (!root.TryGetProperty(
+                    "point_of_interaction", out var interaction) ||
+                !interaction.TryGetProperty(
+                    "transaction_data", out var transactionData))
+            {
+                throw new InvalidOperationException(
+                    "Dados do QR Code não encontrados.");
+            }
+
+            var qrCode =
+                LerTexto(transactionData, "qr_code");
+
+            if (string.IsNullOrWhiteSpace(qrCode))
+            {
+                throw new InvalidOperationException(
+                    "O provedor não retornou um PIX válido.");
+            }
 
             return new PixInitResult
             {
-                ProviderPaymentId = id,
-                QrData = qr,
-                QrBase64Png = qrBase64
+                ProviderPaymentId = providerId,
+                QrData = qrCode,
+                QrBase64Png = LerTexto(
+                    transactionData,
+                    "qr_code_base64")
             };
         }
 
+        // ==========================================
+        // CONFERIR PAGAMENTO REAL NO MERCADO PAGO
+        // ==========================================
 
-        // =================== CARTÃO (stub, se usar Stripe p/ cartão) ===================
-        // =================== CARTÃO ===================
-        // Pagamentos online por cartão permanecem
-        // desabilitados até a integração definitiva.
+        public async Task<PixConferenciaResult>
+            ConferirPixAsync(
+                PaymentModel pagamento,
+                PedidoModel pedido,
+                CancellationToken cancellationToken = default)
+        {
+            if (pagamento.PedidoId != pedido.Id ||
+                pagamento.Metodo != PaymentMethod.Pix ||
+                pagamento.Provider != Provider ||
+                pedido.IsDeleted ||
+                !string.Equals(
+                    pedido.MetodoPagamento,
+                    "Pix",
+                    StringComparison.OrdinalIgnoreCase) ||
+                !IdPagamentoValido(
+                    pagamento.ProviderPaymentId))
+            {
+                return new PixConferenciaResult(
+                    false,
+                    false,
+                    "",
+                    "Pagamento local inválido.");
+            }
+
+            var valorEsperado =
+                ObterValorEsperado(pedido);
+
+            if (valorEsperado <= 0 ||
+                pagamento.Amount != valorEsperado)
+            {
+                return new PixConferenciaResult(
+                    false,
+                    false,
+                    "",
+                    "Valor local divergente.");
+            }
+
+            var credenciais =
+                await ObterCredenciaisAsync(
+                    pedido.LojaId,
+                    cancellationToken);
+
+            using var request = new HttpRequestMessage(
+                HttpMethod.Get,
+                "https://api.mercadopago.com/v1/payments/" +
+                Uri.EscapeDataString(
+                    pagamento.ProviderPaymentId));
+
+            request.Headers.Authorization =
+                new AuthenticationHeaderValue(
+                    "Bearer",
+                    credenciais.AccessToken);
+
+            using var response =
+                await _http.SendAsync(
+                    request,
+                    cancellationToken);
+
+            response.EnsureSuccessStatusCode();
+
+            using var stream =
+                await response.Content.ReadAsStreamAsync(
+                    cancellationToken);
+
+            using var document =
+                await JsonDocument.ParseAsync(
+                    stream,
+                    cancellationToken: cancellationToken);
+
+            var root = document.RootElement;
+
+            var status = LerTexto(root, "status");
+
+            if (LerTexto(root, "id") !=
+                    pagamento.ProviderPaymentId ||
+
+                LerTexto(root, "external_reference") !=
+                    ObterReferencia(pedido) ||
+
+                LerTexto(root, "currency_id") != "BRL" ||
+
+                LerTexto(root, "payment_method_id") != "pix" ||
+
+                LerDecimal(root, "transaction_amount") !=
+                    valorEsperado ||
+
+                LerDecimal(root, "transaction_amount_refunded") != 0m ||
+
+                !PagamentoDeTeste(root))
+            {
+                return new PixConferenciaResult(
+                    false,
+                    false,
+                    status,
+                    "Os dados financeiros não correspondem ao pedido.");
+            }
+
+            var aprovado = string.Equals(
+                status,
+                "approved",
+                StringComparison.Ordinal);
+
+            return new PixConferenciaResult(
+                true,
+                aprovado,
+                status,
+                aprovado
+                    ? "Pagamento conferido no Mercado Pago."
+                    : "Pagamento ainda não aprovado.");
+        }
+
+        // ==========================================
+        // CARTÕES ONLINE DESABILITADOS
+        // ==========================================
 
         public Task<CardInitResult> CreateCardPaymentAsync(
             PedidoModel pedido,
@@ -152,8 +428,7 @@ namespace WebApplicationPods.Payments.Gateways
         {
             return Task.FromException<CardInitResult>(
                 new NotSupportedException(
-                    "O pagamento online por cartão " +
-                    "está temporariamente indisponível."));
+                    "Pagamento online por cartão indisponível."));
         }
 
         public Task<ConfirmCardResult> ConfirmCardPaymentAsync(
@@ -164,162 +439,99 @@ namespace WebApplicationPods.Payments.Gateways
                 new ConfirmCardResult
                 {
                     Success = false,
-
-                    Brand = null,
-
-                    Last4 = null,
-
                     FailureReason =
                         "Pagamento online por cartão indisponível."
                 });
         }
 
-        // =================== STATUS ===================
-        public async Task<PaymentStatus> GetStatusAsync(string providerPaymentId)
-        {
-            var token = await ResolveAccessTokenAsync();
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"v1/payments/{providerPaymentId}");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            var resp = await _http.SendAsync(req);
-            var txt = await resp.Content.ReadAsStringAsync();
-            resp.EnsureSuccessStatusCode();
+        // ==========================================
+        // BLOQUEAR CONTRATOS ANTIGOS INSEGUROS
+        // ==========================================
 
-            using var doc = JsonDocument.Parse(txt);
-            var status = doc.RootElement.GetProperty("status").GetString() ?? "";
-            return MapMpStatus(status);
+        public Task<PaymentStatus> GetStatusAsync(
+            string providerPaymentId)
+        {
+            return Task.FromException<PaymentStatus>(
+                new NotSupportedException(
+                    "Utilize a conferência vinculada ao pedido."));
         }
 
-        // =================== WEBHOOK ===================
-        public async Task<(string providerPaymentId, PaymentStatus newStatus, decimal? paidAmount, string extra)>
-            HandleWebhookAsync(HttpRequest request)
+        public Task<(
+            string providerPaymentId,
+            PaymentStatus newStatus,
+            decimal? paidAmount,
+            string extra)> HandleWebhookAsync(HttpRequest request)
         {
-            string? id = null;
-            string? type = null;
-            try
+            throw new NotSupportedException(
+                "Webhook aguardando integração segura.");
+        }
+
+        public Task<string> CreateCheckoutAsync(
+            ClaimsPrincipal user,
+            CheckoutRequest req)
+        {
+            return Task.FromException<string>(
+                new NotSupportedException(
+                    "Checkout hospedado indisponível."));
+        }
+
+        // ==========================================
+        // HELPERS
+        // ==========================================
+
+        private static bool IdPagamentoValido(string id)
+        {
+            return long.TryParse(
+                id,
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out var valor) && valor > 0;
+        }
+
+        private static string LerTexto(
+            JsonElement root,
+            string propriedade)
+        {
+            if (!root.TryGetProperty(
+                    propriedade, out var valor))
             {
-                using var sr = new StreamReader(request.Body, Encoding.UTF8);
-                var body = await sr.ReadToEndAsync();
-                if (!string.IsNullOrWhiteSpace(body))
-                {
-                    using var doc = JsonDocument.Parse(body);
-                    var root = doc.RootElement;
-
-                    if (root.TryGetProperty("type", out var tEl) && tEl.ValueKind == JsonValueKind.String)
-                        type = tEl.GetString();
-
-                    if (root.TryGetProperty("data", out var dEl) &&
-                        dEl.ValueKind == JsonValueKind.Object &&
-                        dEl.TryGetProperty("id", out var idEl))
-                    {
-                        id = idEl.ValueKind == JsonValueKind.Number ? idEl.GetInt64().ToString() : idEl.GetString();
-                    }
-
-                    if (string.IsNullOrWhiteSpace(id) && root.TryGetProperty("resource", out var resEl) &&
-                        resEl.ValueKind == JsonValueKind.String)
-                    {
-                        var res = resEl.GetString() ?? "";
-                        var lastSlash = res.LastIndexOf('/');
-                        if (lastSlash >= 0 && lastSlash + 1 < res.Length)
-                            id = res.Substring(lastSlash + 1);
-                        type ??= "payment";
-                    }
-                }
+                return string.Empty;
             }
-            catch { }
 
-            if (string.IsNullOrWhiteSpace(id))
-                id = request.Query["id"].FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(type))
-                type = request.Query["type"].FirstOrDefault();
-
-            if (!string.Equals(type, "payment", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(id))
-                return ("", PaymentStatus.Pending, null, "evento_ignorado");
-
-            var status = await GetStatusAsync(id);
-            return (id, status, null, "");
-        }
-
-        private static PaymentStatus MapMpStatus(string s) => s?.ToLowerInvariant() switch
-        {
-            "approved" => PaymentStatus.Paid,
-            "authorized" => PaymentStatus.Pending,
-            "in_process" => PaymentStatus.Pending,
-            "in_mediation" => PaymentStatus.Pending,
-            "rejected" => PaymentStatus.Failed,
-            "cancelled" or "canceled" => PaymentStatus.Canceled,
-            "refunded" => PaymentStatus.Canceled,
-            "charged_back" => PaymentStatus.Canceled,
-            _ => PaymentStatus.Pending
-        };
-
-        // ===== Checkout Pro (mantido) =====
-        public async Task<string> CreateCheckoutAsync(System.Security.Claims.ClaimsPrincipal user, CheckoutRequest req)
-        {
-            var creds = await _resolver.GetAsync<MercadoPagoOptions>(user, "MercadoPago");
-            var token = creds?.AccessToken ?? _cfg["Payments:MercadoPago:AccessToken"];
-            if (string.IsNullOrWhiteSpace(token))
-                throw new InvalidOperationException("Mercado Pago AccessToken não configurado.");
-
-            var body = new PreferenceCreateRequest
+            return valor.ValueKind switch
             {
-                Items = new[]
-                {
-                    new PreferenceItem
-                    {
-                        Title = string.IsNullOrWhiteSpace(req.Description) ? "Pedido" : req.Description,
-                        Quantity = 1,
-                        UnitPrice = req.Amount,
-                        CurrencyId = (req.Currency ?? "BRL").ToUpper()
-                    }
-                },
-                BackUrls = new PreferenceBackUrls
-                {
-                    Success = req.SuccessUrl ?? "",
-                    Failure = req.CancelUrl ?? "",
-                    Pending = req.SuccessUrl ?? ""
-                },
-                AutoReturn = "approved"
+                JsonValueKind.String =>
+                    valor.GetString() ?? "",
+
+                JsonValueKind.Number =>
+                    valor.GetRawText(),
+
+                _ => ""
             };
-
-            var json = JsonSerializer.Serialize(body, new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull });
-
-            using var reqMsg = new HttpRequestMessage(HttpMethod.Post, "checkout/preferences");
-            reqMsg.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            reqMsg.Content = new StringContent(json, Encoding.UTF8, "application/json");
-
-            var resp = await _http.SendAsync(reqMsg);
-            resp.EnsureSuccessStatusCode();
-
-            using var stream = await resp.Content.ReadAsStreamAsync();
-            using var doc = await JsonDocument.ParseAsync(stream);
-
-            if (doc.RootElement.TryGetProperty("init_point", out var initPointEl) && initPointEl.ValueKind == JsonValueKind.String)
-                return initPointEl.GetString()!;
-
-            if (doc.RootElement.TryGetProperty("sandbox_init_point", out var sandboxInitEl) && sandboxInitEl.ValueKind == JsonValueKind.String)
-                return sandboxInitEl.GetString()!;
-
-            throw new InvalidOperationException("Não foi possível obter a URL de checkout do Mercado Pago.");
         }
 
-        private sealed class PreferenceCreateRequest
+        private static decimal? LerDecimal(
+            JsonElement root,
+            string propriedade)
         {
-            [JsonPropertyName("items")] public PreferenceItem[] Items { get; set; } = Array.Empty<PreferenceItem>();
-            [JsonPropertyName("back_urls")] public PreferenceBackUrls? BackUrls { get; set; }
-            [JsonPropertyName("auto_return")] public string? AutoReturn { get; set; }
+            var texto = LerTexto(root, propriedade);
+
+            return decimal.TryParse(
+                texto,
+                NumberStyles.AllowDecimalPoint |
+                NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture,
+                out var valor)
+                ? valor
+                : null;
         }
-        private sealed class PreferenceItem
+
+        private static bool PagamentoDeTeste(
+            JsonElement root)
         {
-            [JsonPropertyName("title")] public string Title { get; set; } = "";
-            [JsonPropertyName("quantity")] public int Quantity { get; set; }
-            [JsonPropertyName("unit_price")] public decimal UnitPrice { get; set; }
-            [JsonPropertyName("currency_id")] public string CurrencyId { get; set; } = "BRL";
-        }
-        private sealed class PreferenceBackUrls
-        {
-            [JsonPropertyName("success")] public string? Success { get; set; }
-            [JsonPropertyName("failure")] public string? Failure { get; set; }
-            [JsonPropertyName("pending")] public string? Pending { get; set; }
+            return root.TryGetProperty(
+                       "live_mode", out var liveMode) &&
+                   liveMode.ValueKind == JsonValueKind.False;
         }
     }
 }
